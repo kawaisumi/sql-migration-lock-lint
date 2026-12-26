@@ -1,0 +1,7 @@
+# sql-migration-lock-lint
+
+> SQL migration linter for MySQL 8 and PostgreSQL. Reports which DDL statements lock or rewrite a table on a given server version (for example MySQL 8.0.28 and 8.0.30 differ for ADD COLUMN ... AFTER) and returns safe SQL to use instead. CLI, SARIF and MCP server. Deterministic, offline, verified against real servers.
+
+- [README](https://github.com/kawaisumi/sql-migration-lock-lint/blob/main/README.md): install, CLI, MCP setup, rules, configuration
+- [Security](https://github.com/kawaisumi/sql-migration-lock-lint/blob/main/SECURITY.md): threat model and what the output can contain
+- [Verification scripts](https://github.com/kawaisumi/sql-migration-lock-lint/tree/main/verify): comparison with real MySQL and PostgreSQL servers

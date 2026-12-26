@@ -1,0 +1,9 @@
+{
+  "name": "sql-migration-lock-lint-vscode",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Phase 2 skeleton: maps core diagnostics to the VS Code Problems panel. Not packaged yet.",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": { "sql-migration-lock-lint-core": "workspace:*" }
+}

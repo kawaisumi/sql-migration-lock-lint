@@ -1,0 +1,15 @@
+{
+  "name": "sql-migration-lock-lint-core",
+  "version": "0.1.0",
+  "description": "Deterministic, version-aware lock and table-rewrite analysis for MySQL 8 and PostgreSQL migrations. The engine behind sql-migration-lock-lint.",
+  "license": "MIT",
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/kawaisumi/sql-migration-lock-lint.git", "directory": "packages/core" },
+  "keywords": ["sql", "migration", "linter", "mysql", "postgresql", "online-ddl", "lock", "static-analysis"],
+  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "engines": { "node": ">=20" },
+  "scripts": { "build": "tsup src/index.ts --format esm --dts --clean --target node20" },
+  "dependencies": { "libpg-query": "18.3.0", "node-sql-parser": "5.4.0" }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "sql-migration-lock-lint",
+  "version": "0.1.0",
+  "description": "SQL migration linter for MySQL 8 and PostgreSQL: version-aware lock and table-rewrite checks for CI, with SARIF output.",
+  "license": "MIT",
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/kawaisumi/sql-migration-lock-lint.git", "directory": "packages/cli" },
+  "keywords": ["sql", "migration", "linter", "sql-linter", "migration-linter", "mysql", "postgresql", "postgres", "online-ddl", "table-lock", "zero-downtime", "sarif", "ci"],
+  "bin": { "sql-migration-lock-lint": "./dist/main.js", "lock-lint": "./dist/main.js" },
+  "files": ["dist"],
+  "engines": { "node": ">=20" },
+  "scripts": { "build": "tsup" },
+  "dependencies": { "commander": "^14.0.0", "libpg-query": "18.3.0", "node-sql-parser": "5.4.0" },
+  "devDependencies": { "sql-migration-lock-lint-core": "workspace:*" }
+}
