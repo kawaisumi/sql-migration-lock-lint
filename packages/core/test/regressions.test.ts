@@ -677,4 +677,45 @@ describe('safe needs a construct that is known', () => {
     'MySQL, a form with another effect: %s',
     (sql) => expect(verdict(sql, my)).not.toBe('safe'),
   );
+
+  // Sixth attack test: tracking and system tables.
+  it.each([
+    'CREATE TEMP SEQUENCE users; ALTER TABLE public.users DROP COLUMN a;',
+    'CREATE SEQUENCE users; ALTER TABLE users DROP COLUMN a;',
+    'CREATE TEMP SEQUENCE users; DROP SEQUENCE users; TRUNCATE users;',
+    'CREATE TEMP SEQUENCE users; DISCARD TEMP; TRUNCATE users;',
+    'SET search_path = app, public; CREATE SEQUENCE users; DROP SEQUENCE users; TRUNCATE users;',
+  ])('a new sequence never vouches for a table: %s', (sql) => expect(rules(timeout + sql)).toContain('sql/data-loss'));
+
+  it.each([
+    'CREATE SEQUENCE s; DROP SEQUENCE s; ALTER SEQUENCE s RESTART;',
+    'CREATE SEQUENCE IF NOT EXISTS s; ALTER SEQUENCE s RESTART;',
+    'CREATE TEMP SEQUENCE s; ALTER SEQUENCE public.s RESTART;',
+    'CREATE SEQUENCE s; SET search_path = app; ALTER SEQUENCE s RESTART;',
+    ...['ALTER TABLE t DROP COLUMN a;', 'ALTER TABLE t ADD CONSTRAINT users UNIQUE USING INDEX users; ALTER TABLE t DROP CONSTRAINT users;', 'ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY USING INDEX users;', 'DROP INDEX users;'].map(
+      (gone) => `SET search_path = app, public; CREATE TABLE t (a int, b int); CREATE INDEX users ON t (a); ${gone} ALTER INDEX users RENAME TO x;`,
+    ),
+    "DELETE FROM pg_class WHERE relname = 'users';",
+    "UPDATE pg_catalog.pg_class SET relname = 'gone' WHERE relname = 'users';",
+    "WITH x AS (DELETE FROM pg_attribute WHERE attname = 'a' RETURNING 1) SELECT 1;",
+    "INSERT INTO pg_db_role_setting VALUES (0, 0, '{x}');",
+    "COPY pg_class FROM '/x';",
+    'ALTER TABLE users ADD CONSTRAINT c CHECK (false) NOT VALID;',
+    'ALTER TABLE users DROP CONSTRAINT users_pkey;',
+    'ALTER TABLE users ALTER id DROP DEFAULT;',
+    'ALTER TABLE users SET (user_catalog_table = true);',
+  ])('sixth attack test, not safe: %s', (sql) => expect(verdict(timeout + sql)).not.toBe('safe'));
+
+  it.each(["UPDATE mysql.user SET a = 1 WHERE user = 'x';", "DELETE FROM `mysql`.user WHERE user = 'x';", 'INSERT INTO MySQL . user VALUES (1);', "USE mysql; DELETE FROM user WHERE user = 'x';"])(
+    'MySQL system tables: %s',
+    (sql) => expect(verdict(sql, my)).toBe('unchecked'),
+  );
+
+  it('ordinary changes of an existing table stay safe', () => {
+    const sql =
+      "ALTER TABLE users ALTER a SET DEFAULT 1; ALTER TABLE users ALTER a DROP NOT NULL; ALTER TABLE users SET (fillfactor = 90, autovacuum_enabled = false); ALTER TABLE users RESET (fillfactor); " +
+      'ALTER TABLE users ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID; ALTER TABLE users VALIDATE CONSTRAINT c; ALTER TABLE users ALTER a SET NOT NULL; ALTER TABLE users DROP CONSTRAINT c;';
+    expect(all(timeout + sql, { ...pg, singleTransaction: false }).map((d) => d.message)).toEqual([]);
+    expect(verdict("CREATE TEMP TABLE k (a int); INSERT INTO pg_temp.k VALUES (1);")).toBe('safe');
+  });
 });

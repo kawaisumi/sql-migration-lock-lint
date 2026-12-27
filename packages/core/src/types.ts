@@ -182,6 +182,8 @@ export type DdlOp = OpBase &
         charset?: string;
         compressed?: boolean;
       }
+    | { op: 'create_sequence'; name: string }
+    | { op: 'drop_sequence' }
     | { op: 'create_domain'; name: string; constrained: boolean }
     | { op: 'drop_table'; tables: string[]; temporary?: boolean; cascade?: boolean }
     | { op: 'truncate'; tables: string[]; cascade?: boolean }
@@ -335,8 +337,11 @@ export interface Statement {
   /** Problems found while adapting, for example dynamic SQL in a DO block. */
   unanalyzed: { offset: number; reason: string }[];
   /** Valid parts that no rule looks at. Reported, so that they do not pass for safe. */
-  /** With a table, only when that table is not new: it changes what running code sees or may do there. */
-  unchecked: { offset: number; what: string; table?: string }[];
+  /**
+   * With a table or sequence, only when that is not new: it changes what running
+   * code sees or may do there. With a constraint, only when it is not a CHECK of this run.
+   */
+  unchecked: { offset: number; what: string; table?: string; sequence?: string; constraint?: string }[];
   /** Commands that the server refuses inside a transaction block. */
   noTransaction: { offset: number; what: string; insideBlock: boolean }[];
 }

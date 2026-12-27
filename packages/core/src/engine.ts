@@ -83,6 +83,8 @@ export function lint(source: string, options: LintOptions): LintResult {
   /** Tables created in this file. 'maybe': only if they did not exist before. */
   const newTables = new Map<string, 'new' | 'maybe'>();
   const newIndexes = new Set<string>();
+  /** Apart from the tables, so that a sequence never vouches for a table of the same name. */
+  const newSequences = new Set<string>();
   /** Columns that this file adds to existing tables. */
   const newColumns = new Map<string, Set<string>>();
   const diagnostics: Diagnostic[] = [];
@@ -230,7 +232,9 @@ export function lint(source: string, options: LintOptions): LintResult {
       if (op.op === 'rename_index' && !history.isKnownIndex(op.from)) stmt.unchecked.push({ offset: op.offset, what: 'ALTER INDEX ... RENAME, which also renames a table of that name,' });
     }
     for (const u of stmt.unchecked) {
+      if (u.constraint !== undefined && u.table !== undefined && history.isHelperCheck(u.table, u.constraint)) continue;
       if (u.table !== undefined && newTables.get(history.resolve(u.table)) === 'new') continue;
+      if (u.sequence !== undefined && newSequences.has(history.resolve(u.sequence))) continue;
       report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end, raw);
     }
     const reported = new Set<number>();
@@ -307,6 +311,8 @@ export function lint(source: string, options: LintOptions): LintResult {
       if (op.op === 'add_constraint' && op.cascades && newTables.get(history.resolve(op.table)) !== 'new') cascades = true;
       if (op.op === 'drop_table') for (const t of op.tables) newTables.delete(history.resolve(t));
       history.apply(op);
+      if (op.op === 'create_sequence') newSequences.add(history.resolve(op.name));
+      else if (/^(drop|rename)_/.test(op.op)) newSequences.clear();
       if (op.op === 'add_column' && !op.ifNotExists) {
         const table = history.resolve(op.table);
         newColumns.set(table, (newColumns.get(table) ?? new Set()).add(history.key(op.column)));
@@ -326,6 +332,7 @@ export function lint(source: string, options: LintOptions): LintResult {
       session = { ...session, schema: name };
       history.useSchema(name);
       newIndexes.clear();
+      newSequences.clear();
     };
     const undo = (state: SessionState): void => {
       // PostgreSQL also takes back the tables of the transaction and everything it set.

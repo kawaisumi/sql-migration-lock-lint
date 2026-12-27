@@ -12,6 +12,9 @@ export interface TableInfo {
 
 const TEMP_SCHEMA = 'pg_temp';
 
+/** Operations after which every index that this run created is still there under its name, or that handle it below. */
+const KEEPS_INDEXES = new Set<DdlOp['op']>(['create_table', 'create_index', 'rename_index', 'drop_index', 'create_sequence', 'create_domain', 'add_column', 'set_not_null', 'validate_constraint', 'reindex']);
+
 /** Matches no name that a file can contain. */
 export const UNKNOWN_SCHEMA = '\0unknown';
 
@@ -95,6 +98,11 @@ export class SchemaHistory {
     return this.expressionIndexes.has(`${fn}(${column})`.toLowerCase());
   }
 
+  /** A CHECK that this run added only to prove NOT NULL. */
+  isHelperCheck(table: string, name: string): boolean {
+    return this.notNullChecks.has(`${this.resolve(table)}\0${name}`);
+  }
+
   isKnownIndex(name: string): boolean {
     return this.indexNames.has(this.resolve(name));
   }
@@ -122,8 +130,8 @@ export class SchemaHistory {
   }
 
   apply(op: DdlOp): void {
-    // Their indexes go or move along, and the name can reach another table.
-    if (op.op === 'drop_table' || op.op === 'rename_table' || op.op === 'drop_data') this.indexNames.clear();
+    // Anything else can take an index along, and then its name can reach a table.
+    if (!KEEPS_INDEXES.has(op.op)) this.indexNames.clear();
     switch (op.op) {
       case 'create_table': {
         if (op.temporary && !op.table.includes('.')) this.temporary.add(op.table);

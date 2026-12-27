@@ -85,7 +85,9 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
     }
   }
   if (words[0] === 'USE' && raw.tokens.length === 2) {
-    stmt.session.push({ effect: 'schema', name: new Cursor(raw.tokens.slice(1), raw.end).ident(), local: false });
+    const name = new Cursor(raw.tokens.slice(1), raw.end).ident();
+    if (SYSTEM_SCHEMAS.test(name)) stmt.unchecked.push({ offset: raw.start, what: 'A system schema as the default' });
+    stmt.session.push({ effect: 'schema', name, local: false });
     return stmt;
   }
   const fkChecks = foreignKeyChecks(raw);
@@ -105,6 +107,10 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   if (raw.tokens.some((t, i) => /^(OUTFILE|DUMPFILE)$/.test(t.text) && t.type === 'word' && raw.tokens[i - 1]?.text === 'INTO')) {
     stmt.unchecked.push({ offset: raw.start, what: 'The file on the server that SELECT writes' });
   }
+  const writes = /^(INSERT|REPLACE|UPDATE|DELETE|LOAD|WITH)$/.test(words[0] ?? '');
+  if (writes && raw.tokens.some((t, i) => raw.tokens[i + 1]?.text === '.' && raw.tokens[i - 1]?.text !== '.' && t.type !== 'string' && SYSTEM_SCHEMAS.test(plain(t)))) {
+    stmt.unchecked.push({ offset: raw.start, what: 'A statement that can change a system table' });
+  }
   const opening = raw.tokens[0]?.text === '(' ? '(' : words.join(' ').trim();
   const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|FUNCTION|PROCEDURE)/;
   if (stmt.ops.length === 0 && !HARMLESS.test(`${opening} `) && !created.test(opening)) {
@@ -113,6 +119,9 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   }
   return stmt;
 }
+
+/** information_schema is read-only. */
+const SYSTEM_SCHEMAS = /^(mysql|sys|performance_schema)$/i;
 
 const SEVERAL_STATEMENTS =
   'More than one statement stands between two delimiters. Only one can be analyzed, and the body of a stored program cannot. Review it by hand.';

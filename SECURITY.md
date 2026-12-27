@@ -17,6 +17,8 @@ SQL files, file names, configuration files and MCP arguments are untrusted.
 | Terminal or bidi control characters in names | Removed from identifiers and paths, and names are capped at 64 characters | both |
 | Data sent elsewhere | No network, child process or telemetry code. A test fails when such an import appears | `packages/core/test/security.test.ts` |
 
+`safe` is meant for ordinary migrations. The linter reports the tricks it knows, but it is no barrier against SQL that was written to deceive it.
+
 ## What is not hidden
 
 Table, column, index and constraint names, numbers and data types appear in the output, because the advice needs them. A secret that is written as an identifier or as a bare number is therefore visible.

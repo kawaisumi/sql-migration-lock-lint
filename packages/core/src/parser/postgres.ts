@@ -188,9 +188,20 @@ const HARMLESS_ALTER = new Set([
   'INDEX SetRelOptions', 'INDEX ResetRelOptions', 'INDEX SetStatistics', 'INDEX AttachPartition', 'VIEW ColumnDefault', 'TYPE AddColumn',
 ]);
 
-/** ALTER TABLE subcommands that change which rows running code sees, or what it may write. Harmless on a new table only. */
-const CHANGES_BEHAVIOR =
-  /^AT_(((No)?Force|Enable|Disable)RowSecurity|ChangeOwner|(Enable|Disable)(Always|Replica)?(Trig|Rule)(All|User)?|AddInherit|DropInherit|DetachPartition(Finalize)?|ReplicaIdentity|AlterConstraint|(Add|Set|Drop)Identity|DropExpression)$/;
+/**
+ * ALTER TABLE subcommands that a rule looks at, or that change neither what
+ * running code sees nor what it may write. The rest is harmless on a new table only.
+ */
+const HARMLESS_ALTER_TABLE = new Set(
+  (
+    'AddColumn DropColumn AlterColumnType SetNotNull DropNotNull AddConstraint ValidateConstraint AttachPartition SetExpression SetLogged SetUnLogged ' +
+    'SetTableSpace SetAccessMethod SetStatistics SetOptions ResetOptions SetStorage SetCompression ClusterOn DropCluster'
+  )
+    .split(' ')
+    .map((x) => `AT_${x}`),
+);
+/** WITH (...) of a table. Left out is user_catalog_table. */
+const TABLE_OPTIONS = /^(fillfactor|parallel_workers|toast_tuple_target|vacuum_\w+|autovacuum_\w+|log_autovacuum_\w+)$/;
 
 /** Extensions that come with the server or are widely used, and only add functions and types. */
 const KNOWN_EXTENSIONS = new Set(
@@ -363,6 +374,8 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     } else if (type === 'OBJECT_TABLE') {
       ops.push({ op: 'drop_table', tables: names, offset, ...(drop.behavior === 'DROP_CASCADE' ? { cascade: true } : {}) });
       for (const table of names) locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'DROP TABLE' });
+    } else if (type === 'OBJECT_SEQUENCE' && drop.behavior !== 'DROP_CASCADE') {
+      ops.push({ op: 'drop_sequence', offset });
     } else if (type === 'OBJECT_TRIGGER' || type === 'OBJECT_POLICY' || type === 'OBJECT_RULE') {
       const what = `DROP ${type.slice(7)}`;
       for (const l of lists) {
@@ -579,15 +592,15 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   }
   const newSequence = root.CreateSeqStmt;
   if (isNode(newSequence)) {
-    // Tables and sequences share their names, so this is how a sequence is known to be new.
-    ops.push({ op: 'create_table', table: relName(newSequence.sequence), ifNotExists: Boolean(newSequence.if_not_exists) || ctx.insideBlock, offset });
+    const isTemporary = isNode(newSequence.sequence) && newSequence.sequence.relpersistence === 't';
+    if (!newSequence.if_not_exists && !ctx.insideBlock && !isTemporary) ops.push({ op: 'create_sequence', name: relName(newSequence.sequence), offset });
     return;
   }
   const sequence = root.AlterSeqStmt;
   if (isNode(sequence)) {
     const options = (Array.isArray(sequence.options) ? sequence.options : []).map((o) => (isNode(o) && isNode(o.DefElem) ? o.DefElem.defname : undefined));
     // RESTART hands out old numbers again, and OWNED BY lets the sequence go with a table.
-    if (!options.every((o) => o === 'increment' || o === 'cache')) unchecked.push({ offset, what: 'This ALTER SEQUENCE action', table: relName(sequence.sequence) });
+    if (!options.every((o) => o === 'increment' || o === 'cache')) unchecked.push({ offset, what: 'This ALTER SEQUENCE action', sequence: relName(sequence.sequence) });
     return;
   }
   const alterDomain = root.AlterDomainStmt;
@@ -627,8 +640,13 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
     stmt.unchecked.push({ offset: ctx.base, what: 'What the trigger does with later writes' });
   }
   walk(root, (n) => {
+    const written = n.InsertStmt ?? n.UpdateStmt ?? n.DeleteStmt ?? n.MergeStmt ?? (isNode(n.CopyStmt) && n.CopyStmt.is_from ? n.CopyStmt : undefined);
+    if (isNode(written) && /^((pg_catalog|information_schema)\.|(.*\.)?pg_(?!temp\.))/.test(relName(written.relation)) && !UPDATES_SETTINGS.test(relName(written.relation)) && !seen.has('catalog')) {
+      seen.add('catalog');
+      stmt.unchecked.push({ offset: ctx.base, what: 'A change of the system catalog' });
+    }
     const target = isNode(n.UpdateStmt) ? relName(n.UpdateStmt.relation) : '';
-    if (/^(?:pg_catalog\.)?pg_settings$/.test(target)) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
+    if (UPDATES_SETTINGS.test(target)) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
     const operator = isNode(n.A_Expr) && !/BETWEEN|NULLIF/.test(String(n.A_Expr.kind)) ? strings(n.A_Expr.name) : [];
     if (operator.length > 0 && !(OPERATORS.has(operator.at(-1)!) && (operator.length === 1 || operator[0] === 'pg_catalog')) && !seen.has('operator')) {
       seen.add('operator');
@@ -654,6 +672,7 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
   });
 }
 
+const UPDATES_SETTINGS = /^(?:pg_catalog\.)?pg_settings$/;
 const TRIGGER_FUNCTIONS = /^(suppress_redundant_updates_trigger|tsvector_update_trigger|tsvector_update_trigger_column)$/;
 
 const UNKNOWN_SETTING =
@@ -765,19 +784,6 @@ function isUsefulTimeout(value: string | null | undefined): boolean {
   return ms >= 1 && ms <= MAX_TIMEOUT;
 }
 
-const SUPPORTED_ALTER = new Set(
-  (
-    'AddColumn DropColumn AlterColumnType SetNotNull DropNotNull ColumnDefault AddConstraint ValidateConstraint DropConstraint ' +
-    'SetStatistics SetOptions ResetOptions SetStorage SetCompression SetRelOptions ResetRelOptions ClusterOn DropCluster ' +
-    'AttachPartition DetachPartition DetachPartitionFinalize EnableTrig EnableAlwaysTrig EnableReplicaTrig EnableTrigAll EnableTrigUser ' +
-    'DisableTrig DisableTrigAll DisableTrigUser EnableRule EnableAlwaysRule EnableReplicaRule DisableRule EnableRowSecurity ' +
-    'DisableRowSecurity ForceRowSecurity NoForceRowSecurity ReplicaIdentity AddIdentity SetIdentity DropIdentity DropExpression ' +
-    'ChangeOwner DropOids AddInherit DropInherit SetLogged SetUnLogged SetTableSpace SetAccessMethod AlterConstraint'
-  )
-    .split(' ')
-    .map((x) => `AT_${x}`),
-);
-
 const CONSTRAINT_KINDS = {
   CONSTR_FOREIGN: 'foreign',
   CONSTR_CHECK: 'check',
@@ -819,6 +825,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
         lock = 'SHARE ROW EXCLUSIVE';
         locks.push({ table: relName(c.pktable), lock, what: 'ADD FOREIGN KEY' });
       }
+      if (kind === 'check' && !mentionsColumn(c.raw_expr)) unchecked.push({ offset, what: 'A CHECK that names no column' });
       const provesNotNull = kind === 'not_null' ? strings(c.keys)[0] : notNullColumn(c.raw_expr);
       const definition = rangeAfter(ctx, clause, { foreign: 'FOREIGN', check: 'CHECK', unique: 'UNIQUE', primary: 'PRIMARY', exclude: 'EXCLUDE', not_null: 'NOT' }[kind], false);
       ops.push({
@@ -856,10 +863,14 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
     ops.push({ op: 'rewrite', table, kind: 'storage', what, offset });
   } else if (subtype === 'AT_SetExpression') {
     ops.push({ op: 'rewrite', table, kind: 'stored-column', what: 'SET EXPRESSION', column: name, offset });
-  } else if (!SUPPORTED_ALTER.has(subtype)) {
-    unchecked.push({ offset, what: 'This ALTER TABLE action' });
   }
-  if (CHANGES_BEHAVIOR.test(subtype)) unchecked.push({ offset, what: 'This ALTER TABLE action', table });
+  const options = isNode(def.List) && Array.isArray(def.List.items) ? def.List.items : [];
+  const harmless =
+    HARMLESS_ALTER_TABLE.has(subtype) ||
+    // Without a definition it is DROP DEFAULT.
+    (subtype === 'AT_ColumnDefault' && cmd.def !== undefined) ||
+    (/^AT_(Set|Reset)RelOptions$/.test(subtype) && options.length > 0 && options.every((o) => isNode(o) && isNode(o.DefElem) && TABLE_OPTIONS.test(String(o.DefElem.defname))));
+  if (!harmless) unchecked.push({ offset, what: 'This ALTER TABLE action', table, ...(subtype === 'AT_DropConstraint' ? { constraint: name } : {}) });
   locks.push({ table, lock, what: 'ALTER TABLE' });
 }
 
@@ -923,6 +934,14 @@ function volatilityOf(expr: unknown): 'fixed' | 'unknown' | 'volatile' {
     else if (result === 'fixed' && !FIXED_FUNCTIONS.has(fn)) result = 'unknown';
   });
   return result;
+}
+
+function mentionsColumn(expr: unknown): boolean {
+  let found = false;
+  walk(expr, (n) => {
+    if (isNode(n.ColumnRef)) found = true;
+  });
+  return found;
 }
 
 /** Column proven not null by an expression such as "a IS NOT NULL [AND ...]". */
