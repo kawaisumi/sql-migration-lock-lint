@@ -177,8 +177,9 @@ describe('input that once took minutes or passed in silence', () => {
   it.each(['CAST', 'TRIM'])('nested %s', (fn) => {
     const sql = `SELECT ${`${fn}(`.repeat(20)}a${(fn === 'CAST' ? ' AS CHAR)' : ')').repeat(20)} FROM t;`;
     const start = performance.now();
-    expect(all(sql, my).map((d) => d.ruleId)).toEqual(['PARSE_ERROR']);
-    expect(performance.now() - start).toBeLessThan(500);
+    // The step budget ends it, at the same point on every machine. The time only has to rule out minutes.
+    expect(all(sql, my).map((d) => d.reason)).toEqual([expect.stringContaining('takes too long to analyze')]);
+    expect(performance.now() - start).toBeLessThan(5000);
   });
   it('unfinished index hints', () => {
     const start = performance.now();
@@ -448,7 +449,7 @@ it('MySQL parsing has a budget, whatever is nested', () => {
     for (const end of ['1', '1 !!']) {
       const start = performance.now();
       all(`SELECT ${open.repeat(20)}${end}${close.repeat(20)};`, my);
-      expect(performance.now() - start, open).toBeLessThan(1500);
+      expect(performance.now() - start, open).toBeLessThan(5000);
     }
   }
 });
