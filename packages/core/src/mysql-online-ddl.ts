@@ -1,5 +1,5 @@
 import type { ColumnType, DdlOp, MysqlDdlClass } from './types.js';
-import type { SchemaHistory } from './history.js';
+import type { SchemaHistory, TableInfo } from './history.js';
 import { atLeast, type Version } from './version.js';
 
 /*
@@ -11,32 +11,104 @@ import { atLeast, type Version } from './version.js';
 const COST: Record<MysqlDdlClass, number> = {
   metadata: 0,
   instant: 1,
-  online: 2,
-  'online-rebuild': 3,
-  unknown: 4,
-  shared: 5,
-  copy: 6,
+  'metadata-inplace': 2,
+  online: 3,
+  'online-rebuild': 4,
+  unknown: 5,
+  shared: 6,
+  copy: 7,
 };
 
+/** Row versions that INSTANT ADD / DROP COLUMN may leave behind before MySQL wants a rebuild. */
+export function rowVersionLimit(v: Version): number | undefined {
+  if (!atLeast(v, 8, 0, 29)) return undefined;
+  return atLeast(v, 9, 1) ? 255 : 64;
+}
+
+/**
+ * One class per action, taking into account what the table and the other
+ * actions look like. algorithm is the one the statement asks for: INPLACE is
+ * refused for some changes that work with INSTANT.
+ */
+export function classifyMysqlOps(ops: DdlOp[], table: string, v: Version, history: SchemaHistory, algorithm?: string): MysqlDdlClass[] {
+  const info = history.table(table);
+  const dropped = new Set(ops.flatMap((op) => (op.op === 'mysql_other' && op.dropsIndex ? [op.dropsIndex.toLowerCase()] : [])));
+  const fulltext = info?.indexes.some((i) => i.kind === 'fulltext' && !dropped.has(i.name?.toLowerCase() ?? '')) ?? false;
+  const isFulltext = (column: string): boolean => history.indexesOn(table, column).some((i) => i.kind === 'fulltext');
+  const classes = ops.map((op) => {
+    const cls = classifyMysqlOp(op, v, history);
+    if (!movesRows(op, cls, info)) return cls;
+    const limit = rowVersionLimit(v);
+    const full = limit !== undefined && (info?.rowVersions ?? 0) >= limit;
+    return cls === 'instant' && (info?.compressed || full) ? 'online-rebuild' : cls;
+  });
+
+  // One action that needs INPLACE takes ALGORITHM=INSTANT away from all of them.
+  const inplace = algorithm === 'INPLACE' || classes.some((c) => c !== 'metadata' && c !== 'instant');
+  const added = new Set(ops.flatMap((op) => (op.op === 'add_column' && op.type?.generated === 'VIRTUAL' ? [op.column.toLowerCase()] : [])));
+  const virtual = ops.some(
+    (op) =>
+      (op.op === 'add_column' && op.type?.generated === 'VIRTUAL') ||
+      (op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated === 'VIRTUAL'),
+  );
+  // A functional index is a hidden virtual column.
+  const functional =
+    (info?.indexes.some((i) => i.functional) ?? false) || ops.some((op) => op.op === 'mysql_other' && op.index?.functional);
+  const moves = ops.map((op, i) => movesRows(op, classes[i]!, info));
+  return classes.map((cls, i) => {
+    const op = ops[i]!;
+    let out: MysqlDdlClass = cls;
+    if (moves[i] && cls === 'instant' && inplace) out = 'online-rebuild';
+    // Neither can be combined with a rebuild that adds or drops a stored column.
+    if ((virtual || functional) && moves[i] && out === 'online-rebuild') return 'copy';
+    if (op.op === 'mysql_other' && op.index?.columns.some((c) => added.has(c)) && out === 'online') return 'shared';
+    // InnoDB cannot rebuild a table with a FULLTEXT index in place, and not add columns to it instantly.
+    if (fulltext) {
+      if (out === 'online-rebuild' || moves[i]) return 'copy';
+      if (op.op === 'change_type' && out === 'online' && !atLeast(v, 8, 0, 12) && isFulltext(op.column)) return 'shared';
+    }
+    return out;
+  });
+}
+
+/** ADD or DROP of a column that is stored in the row. */
+function movesRows(op: DdlOp, cls: MysqlDdlClass, info: TableInfo | undefined): boolean {
+  if (cls === 'copy' || cls === 'shared') return false;
+  if (op.op === 'add_column') return op.type?.generated !== 'VIRTUAL';
+  return op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated !== 'VIRTUAL';
+}
+
 export function classifyMysqlOp(op: DdlOp, v: Version, history: SchemaHistory): MysqlDdlClass {
+  const instantFrom = (patch: number): MysqlDdlClass => (atLeast(v, 8, 0, patch) ? 'instant' : 'online-rebuild');
   switch (op.op) {
     case 'add_column':
-      if (op.generated === 'STORED') return 'copy';
-      if (op.autoIncrement) return 'shared';
-      if (op.generated === 'VIRTUAL' && !op.position) return atLeast(v, 8, 0, 12) ? 'instant' : 'online';
-      if (op.position) return atLeast(v, 8, 0, 29) ? 'instant' : 'online-rebuild';
-      return atLeast(v, 8, 0, 12) ? 'instant' : 'online-rebuild';
-    case 'drop_column':
-      return atLeast(v, 8, 0, 29) ? 'instant' : 'online-rebuild';
+      if (op.type?.generated === 'STORED' || op.expressionDefault) return 'copy';
+      if (op.type?.autoIncrement) return 'shared';
+      if (op.type?.generated === 'VIRTUAL') {
+        if (op.position) return 'copy';
+        return atLeast(v, 8, 0, 12) ? 'instant' : 'online';
+      }
+      return instantFrom(op.position ? 29 : 12);
+    case 'drop_column': {
+      if (history.columnType(op.table, op.column)?.generated === 'VIRTUAL') return atLeast(v, 8, 0, 12) ? 'instant' : 'online';
+      const functional = history.table(op.table)?.indexes.some((i) => i.functional);
+      if (functional && !atLeast(v, 8, 0, 29)) return 'copy';
+      return history.indexesOn(op.table, op.column).length > 0 ? 'online-rebuild' : instantFrom(29);
+    }
+    case 'rename_column':
+      return atLeast(v, 8, 0, 28) ? 'metadata' : 'metadata-inplace';
     case 'change_type': {
-      const charset = op.type.charset ?? history.tableCharset(op.table);
+      const charset = op.type.charset ?? history.table(op.table)?.charset;
       const to = charset ? { ...op.type, charset } : op.type;
       const from = history.columnType(op.table, op.column);
+      if (to.generated === 'STORED') return 'copy';
       let cls = classifyTypeChange(from, to);
-      if (cls === 'instant' && !atLeast(v, 8, 0, 12)) cls = 'online';
-      const nullability = Boolean(from?.notNull) !== Boolean(to.notNull);
-      if (nullability && COST[cls] < COST['online-rebuild']) cls = 'online-rebuild';
-      return op.position && COST[cls] < COST['online-rebuild'] ? 'online-rebuild' : cls;
+      // Whether the expression changed is not compared.
+      if (to.generated === 'VIRTUAL') return cls === 'instant' ? 'unknown' : cls;
+      const renames = op.newName !== undefined && op.newName !== op.column;
+      if (cls === 'instant' && !atLeast(v, 8, 0, renames ? 28 : 12)) cls = 'online';
+      const rebuilds = Boolean(from?.notNull) !== Boolean(to.notNull) || op.position !== undefined;
+      return rebuilds && COST[cls] < COST['online-rebuild'] ? 'online-rebuild' : cls;
     }
     case 'convert_charset':
       return 'copy';
@@ -51,6 +123,9 @@ export function worst(classes: MysqlDdlClass[]): MysqlDdlClass {
   return classes.reduce((a, b) => (COST[b] > COST[a] ? b : a), 'metadata');
 }
 
+export function blocksWrites(cls: MysqlDdlClass): boolean {
+  return cls === 'copy' || cls === 'shared';
+}
 const BYTES: Record<string, number> = { utf8mb4: 4, utf8mb3: 3, utf8: 3, latin1: 1, ascii: 1, binary: 1 };
 const canonicalCharset = (c: string): string => (c === 'utf8' ? 'utf8mb3' : c);
 

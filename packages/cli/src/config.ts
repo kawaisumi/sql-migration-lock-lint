@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { validateRuleSettings, type Dialect, type RuleSetting, type Severity } from 'sql-migration-lock-lint-core';
-import { displayPath, UsageError } from './files.js';
+import { displayPath, readSqlFile, UsageError } from './files.js';
 
 export const CONFIG_NAME = '.locklintrc.json';
 
@@ -30,10 +30,10 @@ export function loadConfig(explicit?: string, cwd = process.cwd()): Config {
   const path = explicit ?? findConfig(cwd);
   if (path === undefined) return {};
   const name = displayPath(path);
+  const text = readSqlFile(path, 1_000_000);
   let raw: unknown;
   try {
-    if (statSync(path).size > 1_000_000) throw new Error('too large');
-    raw = JSON.parse(readFileSync(path, 'utf8').replace(/^\ufeff/, ''));
+    raw = JSON.parse(text);
   } catch {
     // The JSON error message quotes the file, which may not be a config file at all.
     throw new UsageError(`Cannot read ${name} as JSON.`);

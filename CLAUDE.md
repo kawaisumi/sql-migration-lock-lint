@@ -1,30 +1,33 @@
 # Working rules
 
-Deterministic SQL migration linter. `packages/core` (engine, no I/O), `packages/cli`, `packages/mcp`, `packages/vscode` (phase 2 skeleton).
+Deterministic SQL migration linter. `packages/core` (engine without I/O, and `src/node` with file reading and the worker that enforces time limits), `packages/cli`, `packages/mcp`, `packages/vscode` (phase 2 skeleton).
 
 ## Commands
 
 - `pnpm check`: build, type check and all tests. Run it before every commit. The CLI and MCP tests use `dist`, so build first.
-- `pnpm verify:mysql [version]`, `pnpm verify:postgres [version]`: compare with real servers in Docker. Run both when a rule, `mysql-online-ddl.ts`, a lock table or a rewrite guide changes. `DOCKER="sudo docker"` if needed.
+- `pnpm verify:mysql [version]`, `pnpm verify:postgres [version]`, `pnpm verify:type-change [image]`: compare with real servers in Docker. Run them when a rule, `mysql-online-ddl.ts`, a lock table or a rewrite guide changes. `DOCKER="sudo docker"` if needed.
 
 ## When something goes wrong more than once
 
-1. Add a fixture in `fixtures/regressions/NNNN-name.sql` that fails without the fix. Tests pick it up on their own.
+1. Add a fixture in `fixtures/regressions/NNNN-name.sql` that fails without the fix. Tests pick it up on their own. Where a fixture line cannot express it, use `packages/core/test/regressions.test.ts`.
 2. Add one line to "Known mistakes" below.
 3. Never delete or weaken a regression fixture to make a change pass.
 
 ## Rules for the code
 
 - Lock and rewrite behavior comes from a real server or the official manual, never from memory. Add the statement to `verify/`.
-- Anything that cannot be analyzed must produce `PARSE_ERROR`. An internal failure must never look like a clean file.
+- Anything that cannot be analyzed must produce `PARSE_ERROR`. Valid DDL that no rule looks at must produce `UNCHECKED_STATEMENT`, so that the verdict is not `safe`. An internal failure must never look like a clean file.
 - Nothing from a string literal, comment or parser error message may reach a diagnostic. Identifiers go through `quoteName` or `displayName`.
+- `safeRewriteGuide.sql` is complete and runs as it is. Never put a stand-in for a value or a missing step in it: use `steps`, or `template` with `<placeholders>` that do not parse.
+- Severity: error when writes are blocked, data is at risk or the server rejects the statement; warning for an online rebuild or an unknown outcome; info for hints.
+- One problem gives one finding. A general rule skips what a specific rule reported (`ctx.reported`).
 - No network, child process or environment access in `packages/*/src`.
 - Every rule needs at least 2 unsafe and 2 safe fixture lines, and `safeRewriteGuide.sql` has to pass the linter itself.
 - Runtime dependencies must be compatible with MIT. `sql-parser-cst` is GPL and cannot be used.
 
 ## Fixtures
 
-First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` marks the exact line of a finding, `-- ok: rule` documents a safe case. A finding without `expect` fails the test.
+First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` marks the exact line of a finding, `rule(warning)` also its severity, `-- ok: rule` documents a safe case. A finding without `expect` fails the test.
 
 ## Known mistakes
 
@@ -35,3 +38,15 @@ First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` 
 - `ALGORITHM=INSTANT, LOCK=NONE` is always rejected by MySQL (error 1221). Never suggest it.
 - An INPLACE rebuild allows writes. Do not describe it as blocking them.
 - node-sql-parser accepts `foo = 1` as an assignment. Check the statement verb first (`fixtures/malformed/mysql.sql`).
+- A masked literal (`'***'`) in suggested SQL runs and writes that text into the table. Literals never appear in `sql`, not even masked.
+- Swapping a column after a backfill loses the writes made meanwhile, and a primary key cannot be swapped at all. The recipe needs sync triggers, indexes, NOT NULL and defaults (`verify/type-change.mjs`).
+- A temporary table, another schema, a `DO` block or `USE` does not make the real table new (0005, 0006).
+- `/*!80400 ... */` runs only from that version on. Without a given version, a newer comment is a `PARSE_ERROR` (0007).
+- `DELIMITER` can hide several statements in one. An inner `;` is a `PARSE_ERROR` (0008).
+- `sql_mode` and `standard_conforming_strings` change where a string ends (0009, 0010). A carriage return ends a `--` comment in PostgreSQL, not in MySQL.
+- `WHERE id = id` and `OR 1 = 1` hit every row (0011, 0012).
+- One ignore comment covers one statement, also when two share a line (0013).
+- PostgreSQL rounds `lock_timeout = '0.1ms'` to 0, which switches it off (0014). `SET LOCAL` without `BEGIN` does nothing (0015).
+- An index on an expression blocks writes while it is built (0016).
+- MySQL accepts `INSTANT` for some changes where it refuses `INPLACE`: stored columns next to virtual ones, or on a table with a functional index. Classify with the algorithm that the statement asks for.
+- node-sql-parser takes exponential time on nested `CAST` and `TRIM`. Untrusted SQL only runs in the worker, and nesting is limited.

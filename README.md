@@ -23,10 +23,10 @@ No problems found (1 file, 1 statement checked)
 
 ## Why you can trust the answers
 
-- **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36 and 8.4, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, and executes the suggested SQL. CI repeats this every week.
+- **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36, 8.4, 9.0, 9.1 and 9.5, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, also for tables with a `FULLTEXT` or functional index, compression, partitions or used up row versions, and executes the suggested SQL. CI repeats this every week.
 - **Deterministic.** No model, no network access, no database connection. The same input always gives the same result.
-- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`. That finding can be lowered to a warning, but not switched off.
-- **Your data stays out of the reports.** String literals from your SQL never appear in any output. They are masked as `'***'`.
+- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers is listed as unchecked.
+- **Your data stays out of the reports.** String literals from your SQL never appear in any output.
 
 ## Install
 
@@ -53,10 +53,13 @@ echo "CREATE INDEX idx_email ON users(email);" | lock-lint lint --dialect postgr
 # For GitHub Code Scanning
 lock-lint lint ./db/migrations --dialect postgres --version 15 --format sarif > lock-lint.sarif
 
+# One new file, with the older ones as context
+lock-lint lint ./migrations/0042_add_index.sql --history ./migrations --dialect mysql --version 8.0.36
+
 lock-lint explain mysql/add-column-position-lock
 ```
 
-Files in one run are read as one history. A `CHECK ... NOT VALID` that an earlier file validated makes a later `SET NOT NULL` safe, and column types from `CREATE TABLE` allow exact answers about `varchar(50)` to `varchar(100)`.
+Files in one run are read as one history, and `--history` adds earlier files without reporting them. A `CHECK ... NOT VALID` that an earlier file validated makes a later `SET NOT NULL` safe, and column types from `CREATE TABLE` allow exact answers about `varchar(50)` to `varchar(100)`. Down migrations are checked, but do not change that history.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -72,9 +75,11 @@ The server uses stdio and offers three read-only tools.
 
 | Tool | Purpose |
 | --- | --- |
-| `lint_sql({ sql, dialect, version?, mode? })` | Findings with `lockImpact` and a `safeRewriteGuide` that contains SQL to use instead |
-| `lint_migration_file({ path, dialect, version? })` | The same for a `.sql` file inside the project |
+| `lint_sql({ sql, dialect, version?, mode?, detail? })` | A `verdict`, and findings with `lockImpact` and a `safeRewriteGuide` that contains SQL to use instead |
+| `lint_migration_file({ path, dialect, version?, historyDir?, detail? })` | The same for a `.sql` file or a whole directory inside the project |
 | `explain_rule({ ruleId, dialect })` | Locking background, version differences and a safe template |
+
+Answers are compact by default: an explanation is given with the first finding that needs it and not repeated. `detail: "full"` repeats it.
 
 Claude Code:
 
@@ -94,26 +99,45 @@ Cursor and other clients (`mcp.json`):
 
 A line such as this in `CLAUDE.md` or `AGENTS.md` makes agents use it:
 
-> After writing or changing a SQL migration, call `lint_sql` with our server version (MySQL 8.0.28) and apply `safeRewriteGuide` until `safe` is true.
+> After writing or changing a SQL migration, call `lint_sql` with our server version (MySQL 8.0.28) and apply `safeRewriteGuide` until `verdict` is `safe`. If it is `unchecked`, tell me which statements nobody checked.
 
 ## Rules
 
 | Rule | Severity | Finds |
 | --- | --- | --- |
 | `mysql/unsafe-column-type-change` | error | `MODIFY` / `CHANGE` / `CONVERT TO` that copies the table and blocks writes |
-| `mysql/add-column-position-lock` | error | `ADD COLUMN ... FIRST / AFTER` before 8.0.29 |
-| `mysql/drop-column-rebuild` | error | `DROP COLUMN` before 8.0.29 |
-| `mysql/missing-lock-clause` | warning | `ALTER TABLE` that may silently fall back to a copy, or a clause the server rejects |
-| `pg/require-concurrent-index` | error | `CREATE INDEX` / `DROP INDEX` without `CONCURRENTLY` |
-| `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout` |
+| `mysql/missing-lock-clause` | error to info | Everything else that blocks writes (error), rebuilds online (warning) or has no clause to guarantee an online change (info), and clauses the server rejects |
+| `mysql/add-column-position-lock` | warning | `ADD COLUMN ... FIRST / AFTER` that rebuilds the table before 8.0.29 |
+| `mysql/drop-column-rebuild` | warning | `DROP COLUMN` that rebuilds the table: before 8.0.29, or when the column is indexed |
+| `mysql/instant-ddl-bug` | error | `INSTANT` add or drop of a column on 8.0.29, which can corrupt data |
+| `pg/require-concurrent-index` | error | `CREATE INDEX`, `DROP INDEX`, `REINDEX`, `ADD UNIQUE` and `ADD PRIMARY KEY` that build under a lock, and `CONCURRENTLY` inside a transaction |
+| `pg/table-rewrite` | error | `ADD COLUMN` with a volatile default, serial or stored generated column, `VACUUM FULL`, `CLUSTER`, `SET UNLOGGED`, `REFRESH MATERIALIZED VIEW` |
+| `pg/constraint-without-not-valid` | error | `ADD FOREIGN KEY` / `ADD CHECK` without `NOT VALID` |
 | `pg/not-null-without-not-valid` | error | `SET NOT NULL` without a validated `CHECK` |
 | `pg/alter-column-type-rewrite` | error | `ALTER COLUMN TYPE` that rewrites the table |
-| `sql/dml-without-where` | error | `UPDATE` / `DELETE` without an effective `WHERE` |
+| `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout` |
+| `sql/dml-without-where` | error | `UPDATE` / `DELETE` without a `WHERE`, or with one that is always true |
 | `sql/non-sargable-predicate` | warning | `DATE(created_at) = ...`, `LOWER(email) = ...` |
 | `sql/leading-wildcard-like` | warning | `LIKE '%keyword'` |
 | `sql/limit-without-order-by` | warning | `LIMIT` without `ORDER BY`, very large `OFFSET` |
 
-Findings become warnings where the answer depends on something the SQL does not show, such as the old type of a column. Tables created in the same file are exempt from the locking rules.
+Severity follows from what happens to your users. **Error**: writes are blocked for as long as the table is large, data is at risk, or the server rejects the statement. **Warning**: the table is rebuilt while writes continue, or the answer depends on something the SQL does not show, such as the old type of a column. **Info**: a hint.
+
+Tables created in the same run are exempt from the locking rules. After `CREATE TABLE IF NOT EXISTS` the table may have existed before, so findings are kept, one level lower.
+
+### Verdict
+
+Every result has a `verdict`, so "nothing found" is never confused with "nothing checked":
+
+| Verdict | Meaning |
+| --- | --- |
+| `safe` | Every statement was checked, and at most hints are left |
+| `unchecked` | Nothing was found, but some statements have no rule. Each one is listed as `UNCHECKED_STATEMENT` (info) |
+| `unsafe` | At least one error or warning |
+
+### Suggested SQL
+
+`safeRewriteGuide.sql` is complete and can run as it is. It is left out when your statement holds text values, because those are never repeated: `steps` then says what to change. `safeRewriteGuide.template` has `<placeholders>` and fails until you fill them in. For a column type change it is a full recipe with triggers that keep both columns in sync. [`verify/type-change.mjs`](verify/type-change.mjs) runs that recipe on real servers while another session keeps writing, and checks that no write is lost.
 
 ## Exceptions
 
@@ -157,11 +181,11 @@ steps:
 
 ## Limits
 
-- Only the SQL text is analyzed. Table sizes, and options such as `ROW_FORMAT=COMPRESSED` on an existing table, are not visible.
+- Only the SQL text is analyzed. Table sizes are not visible, and existing indexes, column types or options such as `ROW_FORMAT=COMPRESSED` only when the migration that created them is part of the run.
 - SQL inside application code, and the bodies of functions, procedures and triggers, are not checked. Static SQL in PostgreSQL `DO` blocks is checked.
 - MySQL `CREATE PROCEDURE` and compound triggers are reported as `PARSE_ERROR`.
 - PostgreSQL syntax is parsed with the PostgreSQL 18 grammar, so syntax that is too new for your server is not reported.
-- PostgreSQL `ADD COLUMN` with a volatile default and `ADD CONSTRAINT` without `NOT VALID` have no rule of their own yet.
+- One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. After that it is reported as not checked.
 - MariaDB, Aurora-specific DDL and other forks are not verified.
 
 ## Alternatives

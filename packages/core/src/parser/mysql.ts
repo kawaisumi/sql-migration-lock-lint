@@ -1,9 +1,10 @@
 import nodeSqlParser from 'node-sql-parser/build/mysql.js';
+import { namePart } from '../sql-text.js';
 import type { DdlOp, QueryFact, Statement } from '../types.js';
 import { Cursor } from './cursor.js';
 import { SqlParseError } from './error.js';
-import { blankNonTokens, maskedText, type RawStatement, type Token } from './lexer.js';
-import { parseAlterTable, parseCreateTable } from './mysql-ddl.js';
+import { blankNonTokens, type RawStatement, type Token } from './lexer.js';
+import { parseAlterTable, parseCreateTable, parseIndexStatement, parseOptimizeTable } from './mysql-ddl.js';
 import { isNode, walk, type AstNode } from './walk.js';
 
 const parser = new nodeSqlParser.Parser();
@@ -18,6 +19,10 @@ const STATEMENT_VERBS = new Set(
   ).split(' '),
 );
 
+/** Statements without a rule that take no lock worth reporting, or that only concern rows. */
+const HARMLESS =
+  /^(?:ALTER (?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|EVENT|FUNCTION|PROCEDURE)|ANALYZE|BEGIN|COMMIT|DEALLOCATE|DELETE|DESC|DESCRIBE|DO|DROP (?:VIEW|USER|ROLE|EVENT|FUNCTION|PROCEDURE|TRIGGER|TEMPORARY)|EXPLAIN|GRANT|INSERT|LOAD|RENAME|REPLACE|REVOKE|ROLLBACK|SAVEPOINT|SELECT|SET|SHOW|START|TABLE|UNLOCK|UPDATE|USE|VALUES|WITH|\()(?: |$)/;
+
 export function parseMysql(raw: RawStatement, sql: string): Statement {
   const stmt: Statement = {
     dialect: 'mysql',
@@ -27,16 +32,23 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
     facts: [],
     session: [],
     locks: [],
-    maskedText: maskedText(raw),
+    tokens: raw.tokens,
     unanalyzed: [],
+    unchecked: [],
+    noTransaction: [],
   };
+  assertSingleStatement(raw);
   const words = raw.tokens.slice(0, 4).map((t) => (t.type === 'word' ? t.text : ''));
 
-  if (words[0] === 'ALTER' && words[1] === 'TABLE') {
-    const alter = parseAlterTable(raw.tokens, raw.end);
-    stmt.mysqlAlter = { table: alter.table, clause: alter.clause };
-    stmt.ops = alter.ops;
-    return stmt;
+  if (words[0] === 'ALTER' && words[1] === 'TABLE') return Object.assign(stmt, parseAlterTable(raw.tokens, raw.end));
+  if (words[0] === 'CREATE' && (words[1] === 'INDEX' || words[2] === 'INDEX') && /^(INDEX|UNIQUE|FULLTEXT|SPATIAL)$/.test(words[1]!)) {
+    return Object.assign(stmt, parseIndexStatement(raw.tokens, raw.end));
+  }
+  if (words[0] === 'DROP' && words[1] === 'INDEX') return Object.assign(stmt, parseIndexStatement(raw.tokens, raw.end));
+  if (words[0] === 'OPTIMIZE') {
+    const [first, ...others] = parseOptimizeTable(raw.tokens, raw.end);
+    if (others.length > 0) stmt.unanalyzed.push({ offset: raw.start, reason: 'Only the first table of OPTIMIZE TABLE is analyzed. Write one statement per table.' });
+    return Object.assign(stmt, first);
   }
   if (words[0] === 'CREATE' && (words[1] === 'TABLE' || (words[1] === 'TEMPORARY' && words[2] === 'TABLE'))) {
     const create = parseCreateTable(raw.tokens, raw.end);
@@ -45,8 +57,18 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
       return stmt;
     }
   }
+  if (words[0] === 'USE' && raw.tokens.length === 2) {
+    stmt.session.push({ effect: 'schema', name: new Cursor(raw.tokens.slice(1), raw.end).ident(), local: false });
+    return stmt;
+  }
   const fkChecks = foreignKeyChecks(raw);
   if (fkChecks !== undefined) stmt.session.push({ effect: 'foreign_key_checks', enabled: fkChecks });
+  if (changesQuoting(raw)) {
+    stmt.unanalyzed.push({
+      offset: raw.start,
+      reason: 'This sql_mode changes how quotes and backslashes are read, so the statements after it may be split in the wrong place. Check the rest of the file by hand.',
+    });
+  }
   if (isHarmlessStatement(raw)) return stmt;
   // The library reads "foo = 1" as an assignment, so a typo in the verb could pass.
   if (!STATEMENT_VERBS.has(words[0] ?? '') && raw.tokens[0]?.text !== '(') {
@@ -54,9 +76,34 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   }
 
   const ast = parseWithLibrary(raw, sql);
+  if (Array.isArray(ast) && ast.length > 1) throw new SqlParseError(SEVERAL_STATEMENTS, raw.start);
   for (const root of Array.isArray(ast) ? ast : [ast]) collectOps(root as AstNode, raw.start, stmt.ops);
+  if (words.slice(0, 3).includes('TEMPORARY')) for (const op of stmt.ops) if (op.op === 'create_table') op.temporary = true;
   collectFacts(ast, raw, stmt.facts);
+  const opening = raw.tokens[0]?.text === '(' ? '(' : words.join(' ').trim();
+  const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|EVENT|FUNCTION|AGGREGATE|PROCEDURE|TRIGGER)/;
+  if (stmt.ops.length === 0 && !HARMLESS.test(`${opening} `) && !created.test(opening)) {
+    const what = words.slice(0, /^(CALL|EXECUTE|PREPARE|TRUNCATE)$/.test(words[0]!) ? 1 : 2).join(' ').trim();
+    stmt.unchecked.push({ offset: raw.start, what });
+  }
   return stmt;
+}
+
+const SEVERAL_STATEMENTS =
+  'More than one statement stands between two delimiters. Only one can be analyzed, and the body of a stored program cannot. Review it by hand.';
+
+/** With a custom DELIMITER the server gets everything between two of them, and runs all of it. */
+function assertSingleStatement({ tokens }: RawStatement): void {
+  const at = tokens.findIndex((t, i) => t.type === 'op' && t.text === ';' && i < tokens.length - 1);
+  if (at >= 0) throw new SqlParseError(SEVERAL_STATEMENTS, tokens[0]!.start);
+}
+
+/** SET sql_mode with a mode that changes where a string literal ends. */
+function changesQuoting(raw: RawStatement): boolean {
+  if (raw.tokens[0]?.text !== 'SET') return false;
+  const at = raw.tokens.findIndex((t) => t.text === 'SQL_MODE' || /^`sql_mode`$/i.test(t.raw));
+  if (at < 0) return false;
+  return raw.tokens.slice(at).some((t) => (t.type === 'string' ? /NO_BACKSLASH_ESCAPES|ANSI/i.test(t.raw) : t.type === 'number' && Number(t.raw) > 0));
 }
 
 /** SET foreign_key_checks = 0, in any of its spellings. */
@@ -102,7 +149,27 @@ function isHarmlessStatement(raw: RawStatement): boolean {
   return false;
 }
 
+/** The library needs exponential time for these when they are nested. */
+const EXPONENTIAL = /^(CAST|TRIM|CONVERT)$/;
+const MAX_EXPONENTIAL_NESTING = 5;
+
+function assertAffordable(raw: RawStatement): void {
+  const open: boolean[] = [];
+  let depth = 0;
+  raw.tokens.forEach((t, i) => {
+    if (t.type !== 'op') return;
+    if (t.text === '(') {
+      const slow = EXPONENTIAL.test(raw.tokens[i - 1]?.text ?? '');
+      open.push(slow);
+      if (slow && ++depth > MAX_EXPONENTIAL_NESTING) {
+        throw new SqlParseError(`CAST and TRIM are nested deeper than ${MAX_EXPONENTIAL_NESTING} levels.`, t.start);
+      }
+    } else if (t.text === ')' && open.pop()) depth--;
+  });
+}
+
 function parseWithLibrary(raw: RawStatement, sql: string): unknown {
+  assertAffordable(raw);
   const text = blankUnsupportedClauses(raw, blankNonTokens(raw, sql));
   try {
     return parser.astify(text, { database: 'mysql', parseOptions: { includeLocations: true } });
@@ -125,9 +192,12 @@ function blankUnsupportedClauses(raw: RawStatement, text: string): string {
     // Index hints: USE | FORCE | IGNORE INDEX (a, b)
     if (/^(USE|FORCE|IGNORE)$/.test(t.text) && /^(INDEX|KEY)$/.test(tokens[i + 1]?.text ?? '')) {
       let j = i + 2;
-      if (tokens[j]?.text === 'FOR') while (tokens[j] && tokens[j]!.text !== '(') j++;
+      // FOR JOIN, FOR ORDER BY or FOR GROUP BY
+      if (tokens[j]?.text === 'FOR') j += tokens[j + 1]?.text === 'JOIN' ? 2 : 3;
       if (tokens[j]?.text !== '(') continue;
-      while (tokens[j] && tokens[j]!.text !== ')') j++;
+      do j++;
+      while (tokens[j] && !/^[();]$/.test(tokens[j]!.text));
+      if (tokens[j]?.text !== ')') continue;
       const close = tokens[j];
       if (close) ranges.push([t.start, close.end]);
     }
@@ -156,14 +226,14 @@ function isDuplicateKeyAt(tokens: Token[], i: number): boolean {
 
 function tableName(node: unknown): string {
   if (!isNode(node)) return '';
-  const table = typeof node.table === 'string' ? node.table : '';
-  return typeof node.db === 'string' && node.db ? `${node.db}.${table}` : table;
+  const table = typeof node.table === 'string' ? namePart(node.table) : '';
+  return typeof node.db === 'string' && node.db ? `${namePart(node.db)}.${table}` : table;
 }
 
 function collectOps(ast: AstNode, offset: number, ops: DdlOp[]): void {
   if (ast.type === 'create' && ast.keyword === 'table') {
     const table = tableName(Array.isArray(ast.table) ? ast.table[0] : ast.table);
-    ops.push({ op: 'create_table', table, ifNotExists: Boolean(ast.if_not_exists), columns: new Map(), offset });
+    ops.push({ op: 'create_table', table, ifNotExists: Boolean(ast.if_not_exists), offset });
   } else if (ast.type === 'drop' && ast.keyword === 'table' && Array.isArray(ast.name)) {
     ops.push({ op: 'drop_table', tables: ast.name.map(tableName), offset });
   } else if (ast.type === 'rename' && Array.isArray(ast.table)) {
@@ -274,6 +344,7 @@ function hasEquality(where: unknown): boolean {
 
 function whereState(where: unknown): 'missing' | 'constant' | 'present' {
   if (!where) return 'missing';
+  if (isAlwaysTrue(where)) return 'constant';
   let dynamic = false;
   walk(where, (n) => {
     // Parameters, columns, functions and subqueries can all make the filter selective.
@@ -283,6 +354,24 @@ function whereState(where: unknown): 'missing' | 'constant' | 'present' {
     return !dynamic;
   });
   return dynamic ? 'present' : 'constant';
+}
+
+/** Conditions such as id = id, or x = 1 OR 1 = 1. Anything else is taken as selective. */
+function isAlwaysTrue(node: unknown, depth = 0): boolean {
+  if (!isNode(node) || depth > 50) return false;
+  if (node.type === 'bool') return node.value === true;
+  if (node.type === 'number') return Number(node.value) !== 0;
+  if (node.type !== 'binary_expr') return false;
+  const { operator, left, right } = node;
+  if (operator === 'OR' || operator === '||') return isAlwaysTrue(left, depth + 1) || isAlwaysTrue(right, depth + 1);
+  if (operator === 'AND' || operator === '&&') return isAlwaysTrue(left, depth + 1) && isAlwaysTrue(right, depth + 1);
+  return /^(=|<=|>=|<=>|LIKE)$/.test(String(operator)) && sameOperand(left, right);
+}
+
+function sameOperand(a: unknown, b: unknown): boolean {
+  if (!isNode(a) || !isNode(b) || a.type !== b.type) return false;
+  if (a.type === 'column_ref') return columnIn(a) === columnIn(b) && String(a.table ?? '') === String(b.table ?? '');
+  return /^(number|single_quote_string|double_quote_string|string|bool)$/.test(String(a.type)) && a.value === b.value;
 }
 
 /** First column used in the expression, ignoring subqueries. */

@@ -11,6 +11,8 @@ export interface Fixture {
   options: LintOptions;
   /** "line ruleId", sorted. */
   expected: string[];
+  /** "line ruleId severity", for markers such as rule(warning). */
+  severities: string[];
   /** Rules that a line documents as not triggering. */
   ok: string[];
 }
@@ -26,10 +28,15 @@ export function loadFixtures(): Fixture[] {
       const params = Object.fromEntries(header.split(/\s+/).map((p) => p.split('=')));
       const expected: string[] = [];
       const ok: string[] = [];
+      const severities: string[] = [];
       sql.split('\n').forEach((line, i) => {
         const e2 = /-- expect: (.*)$/.exec(line)?.[1];
         const o = /-- ok: (.*)$/.exec(line)?.[1];
-        for (const r of e2?.split(/,\s*/) ?? []) expected.push(`${i + 1} ${r}`);
+        for (const marker of e2?.split(/,\s*/) ?? []) {
+          const [, rule, severity] = /^([^(]+)(?:\((\w+)\))?$/.exec(marker)!;
+          expected.push(`${i + 1} ${rule}`);
+          if (severity) severities.push(`${i + 1} ${rule} ${severity}`);
+        }
         for (const r of o?.split(/,\s*/) ?? []) ok.push(r);
       });
       return {
@@ -37,6 +44,7 @@ export function loadFixtures(): Fixture[] {
         sql,
         options: { dialect: params.dialect as Dialect, version: params.version, ...(params.mode ? { mode: params.mode } : {}) },
         expected: expected.sort(),
+        severities,
         ok,
       } as Fixture;
     });

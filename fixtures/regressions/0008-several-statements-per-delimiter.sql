@@ -1,0 +1,6 @@
+-- test: dialect=mysql version=8.0.36
+DELIMITER //
+SELECT 1; ALTER TABLE users MODIFY a BIGINT; // -- expect: PARSE_ERROR
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1; // -- ok: PARSE_ERROR
+CREATE TABLE a (id INT); DELETE FROM users; // -- expect: PARSE_ERROR
+DELIMITER ;

@@ -1,4 +1,5 @@
-import type { ColumnType, Dialect } from './types.js';
+import type { Token } from './parser/lexer.js';
+import type { ColumnType, Dialect, SourceRange, Statement } from './types.js';
 
 const RESERVED = new Set(
   (
@@ -10,15 +11,26 @@ const RESERVED = new Set(
   ).split(' '),
 );
 
+/** Stands for a dot inside a quoted identifier, so that it is not taken for "schema.table". */
+const INNER_DOT = '\u0001';
+
+/** One part of a name as the parsers hand it over. */
+export function namePart(name: string): string {
+  return name.includes('.') ? name.replaceAll('.', INNER_DOT) : name;
+}
+
+/** Control, format (bidi, zero-width, tag) and line-separator characters. */
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+const MAX_IDENTIFIER = 64;
+
 /**
  * Prepares an identifier for output. Identifiers come from untrusted files and
- * end up in terminals and in model context, so control characters are dropped
+ * end up in terminals and in model context, so invisible characters are dropped
  * and the length is capped at what the databases allow.
  */
 export function cleanIdentifier(name: string): string {
-  // eslint-disable-next-line no-control-regex
-  const cleaned = name.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, '');
-  return cleaned.length > 64 ? `${cleaned.slice(0, 61)}...` : cleaned;
+  const cleaned = name.replaceAll(INNER_DOT, '.').replace(INVISIBLE, '');
+  return cleaned.length > MAX_IDENTIFIER ? `${cleaned.slice(0, MAX_IDENTIFIER - 3)}...` : cleaned;
 }
 
 /** Quotes each part of a possibly qualified name only where the dialect needs it. */
@@ -39,31 +51,88 @@ export function displayName(name: string): string {
   return `"${cleanIdentifier(name).replaceAll('"', '')}"`;
 }
 
-export function renderType(type: ColumnType): string {
-  // ENUM and SET members are data, so they are masked like any other literal.
-  const args = type.args.map((a) => (/^\d+$/.test(a) ? a : "'***'"));
-  const parts = [type.base.toUpperCase() + (args.length > 0 ? `(${args.join(',')})` : '')];
+/** PostgreSQL reports its internal names. People write the SQL ones. */
+const PG_TYPE_NAMES: Record<string, string> = {
+  int2: 'smallint',
+  int4: 'integer',
+  int8: 'bigint',
+  float4: 'real',
+  float8: 'double precision',
+  bool: 'boolean',
+  bpchar: 'char',
+};
+
+export function renderType(type: ColumnType, dialect: Dialect): string {
+  // ENUM and SET members are data, so they are never shown.
+  const list = type.args.some((a) => !/^\d{1,5}$/.test(a)) ? '<your list>' : type.args.join(',');
+  const args = type.args.length > 0 ? `(${list})` : '';
+  if (dialect === 'postgres') {
+    const array = type.base.endsWith('[]') ? '[]' : '';
+    const base = array ? type.base.slice(0, -2) : type.base;
+    const known = Object.hasOwn(PG_TYPE_NAMES, base) ? PG_TYPE_NAMES[base] : undefined;
+    return `${known ?? quoteName(base, dialect)}${args}${array}`;
+  }
+  const parts = [type.base.toUpperCase() + args];
   if (type.unsigned) parts.push('UNSIGNED');
-  if (type.charset) parts.push(`CHARACTER SET ${cleanIdentifier(type.charset)}`);
+  if (type.charset) parts.push(`CHARACTER SET ${type.charset}`);
   return parts.join(' ');
 }
 
 const MAX_SQL = 800;
 
-/** Statement text for a rewrite, or undefined when it is too long to be useful. */
-export function shortSql(text: string): string | undefined {
-  if (text.length > MAX_SQL * 2) return undefined;
-  // eslint-disable-next-line no-control-regex
-  const cleaned = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069]/g, '');
-  return cleaned.length <= MAX_SQL ? cleaned : undefined;
+/**
+ * Source text of a range without comments. Undefined when it cannot be repeated
+ * exactly: it holds a string literal, an identifier that would have to be
+ * cleaned, or is too long. Callers then describe the change in words.
+ */
+export function renderTokens(tokens: Token[], skip: SourceRange[] = []): string | undefined {
+  let out = '';
+  let previous: Token | undefined;
+  for (const t of tokens) {
+    if (skip.some((r) => t.start >= r.start && t.end <= r.end)) continue;
+    if (t.type === 'string' || t.raw.length > MAX_IDENTIFIER + 2) return undefined;
+    if (t.type !== 'op' && t.raw.search(INVISIBLE) !== -1) return undefined;
+    if (previous && t.start > previous.end) out += ' ';
+    out += t.raw;
+    if (out.length > MAX_SQL) return undefined;
+    previous = t;
+  }
+  return out === '' ? undefined : out;
 }
 
-/** Appends ALGORITHM / LOCK to a masked ALTER TABLE, replacing the ones already there. */
-export function withClause(maskedAlter: string, clause: string): string | undefined {
-  // Checked first, because this runs once per finding.
-  if (shortSql(maskedAlter) === undefined) return undefined;
-  const bare = maskedAlter
-    .replace(/,\s*(?:ALGORITHM|LOCK)\s*=?\s*[A-Za-z]+/gi, '')
-    .replace(/\s(?:ALGORITHM|LOCK)\s*=\s*[A-Za-z]+\s*,/gi, ' ');
-  return shortSql(`${bare}, ${clause};`);
+export function tokensIn(tokens: Token[], range: SourceRange): Token[] {
+  return tokens.filter((t) => t.start >= range.start && t.end <= range.end);
+}
+
+const NOT_REPEATED = 'It is not repeated here, because it holds text values or is too long';
+
+/** The statement with this ALGORITHM / LOCK clause: as SQL when it can be shown, and always in words. */
+export function withClause(stmt: Statement, clause: string, skip: SourceRange[] = []): { sql?: string; step: string } {
+  const alter = stmt.mysqlAlter!;
+  const written = alter.style === 'index' ? clause.replace(', ', ' ') : clause;
+  const step =
+    `Keep your statement${skip.length > 0 ? ' but remove FIRST / AFTER,' : ''} and ` +
+    (alter.clause.algorithm || alter.clause.lock ? 'replace its ALGORITHM / LOCK clause with' : 'add this clause at the end:') +
+    ` ${written}. ${NOT_REPEATED}.`;
+  if (alter.style === 'optimize') {
+    return { sql: `ALTER TABLE ${quoteName(alter.table, 'mysql')} ENGINE=InnoDB, ${clause};`, step: 'Run the statement in sql.' };
+  }
+  const head = alter.parts.length > 50 ? undefined : renderTokens(tokensIn(stmt.tokens, alter.head));
+  if (head === undefined) return { step };
+  if (alter.style === 'index') return { sql: `${head} ${written};`, step: 'Run the statement in sql.' };
+  const parts = alter.parts.map((p) => renderTokens(tokensIn(stmt.tokens, p), skip));
+  const body = parts.join(', ');
+  if (parts.includes(undefined) || body.length > MAX_SQL) return { step };
+  // Partition clauses have to come last, and some follow without a comma.
+  const sql = /\bPARTITION(?:S|ING)?\b/i.test(body)
+    ? `${head} ${clause}${/^(?:PARTITION|REMOVE)\b/i.test(body) ? '' : ','} ${body};`
+    : `${head} ${body}, ${clause};`;
+  return { sql, step: 'Run the statement in sql.' };
+}
+
+/** For steps: the statement itself when it can be shown, or how to refer to it. */
+export const HIDDEN_STATEMENT = 'your statement (not repeated here, because it holds text values or is too long)';
+
+export function article(lock: string): string {
+  return `${/^[AEIOU]/.test(lock) ? 'an' : 'a'} ${lock}`;
 }

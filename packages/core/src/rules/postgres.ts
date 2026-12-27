@@ -1,14 +1,52 @@
-import type { ColumnType, LockImpact } from '../types.js';
-import { displayName, quoteName, renderType, shortSql } from '../sql-text.js';
-import type { Finding, Rule } from './types.js';
+import type { ColumnType, DdlOp, LockImpact, SafeRewriteGuide, SourceRange, Statement } from '../types.js';
+import { article, displayName, HIDDEN_STATEMENT, quoteName, renderTokens, renderType, tokensIn } from '../sql-text.js';
+import type { Finding, Rule, RuleContext } from './types.js';
 
 const EXPLICIT_LOCKING = 'https://www.postgresql.org/docs/current/explicit-locking.html';
 const ALTER_DOC = 'https://www.postgresql.org/docs/current/sql-altertable.html';
 const TIMEOUT = "SET lock_timeout = '5s';";
 
 const q = (name: string): string => quoteName(name, 'postgres');
-const constraintName = (table: string, column: string): string =>
-  q(`${table.split('.').at(-1)}_${column}_not_null`.slice(0, 63));
+/** <table>_<column>_<suffix>, within the 63 bytes that PostgreSQL keeps. */
+const objectName = (table: string, column: string, suffix: string): string =>
+  q(`${`${table.split('.').at(-1)}_${column}`.slice(0, 63 - suffix.length)}${suffix}`);
+const constraintName = (table: string, column: string): string => objectName(table, column, '_not_null');
+const list = (columns: string[]): string => columns.map(q).join(', ');
+const source = (stmt: Statement, range: SourceRange | undefined): string | undefined =>
+  range && renderTokens(tokensIn(stmt.tokens, range));
+
+type AddConstraint = Extract<DdlOp, { op: 'add_constraint' }>;
+
+/** renderType leaves a collation out, so sql would lose it. */
+const hasCollation = (stmt: Statement): boolean => stmt.tokens.some((t) => t.text === 'COLLATE');
+
+/**
+ * sql for a constraint. One that was written inside ADD COLUMN needs the column
+ * first. That is only spelled out where nothing of the column gets lost.
+ */
+function constraintSql(op: AddConstraint, stmt: Statement, ctx: RuleContext, word: string, before: string[], after: string[]): Pick<SafeRewriteGuide, 'steps' | 'sql'> {
+  const sql = [...before, ...after].join('\n');
+  if (op.inlineColumn === undefined) return { steps: ['Run the statements in sql, each in its own transaction.'], sql };
+  const type = stmt.ops.flatMap((o) => (o.op === 'add_column' && o.column === op.inlineColumn && o.type ? [o.type] : []))[0];
+  const others = stmt.ops.some(
+    (o) =>
+      (o.op === 'add_constraint' && o !== op && o.inlineColumn === op.inlineColumn) ||
+      (o.op === 'rewrite' && o.column === op.inlineColumn && (o.kind !== 'domain' || ctx.history.isConstrainedDomain(o.what))),
+  );
+  if (type && !hasCollation(stmt) && !type.hasDefault && !type.notNull && !type.generated && !type.autoIncrement && !others) {
+    const add = `ALTER TABLE ${q(op.table)} ADD COLUMN ${q(op.inlineColumn)} ${renderType(type, 'postgres')};`;
+    return { steps: ['Run the statements in sql, each in its own transaction.'], sql: [TIMEOUT, add, ...before.filter((l) => l !== TIMEOUT), ...after].join('\n') };
+  }
+  return { steps: [`First add ${q(op.inlineColumn)} without ${word}, in its own statement.`, `Then run, each in its own transaction: ${sql.replaceAll('\n', ' ')}`] };
+}
+
+const FAILS: LockImpact = {
+  level: 'NONE',
+  blocksReads: false,
+  blocksWrites: false,
+  tableRewrite: false,
+  summary: 'PostgreSQL rejects the statement, so nothing is locked but the migration fails.',
+};
 
 // ------------------------------------------------------------------ 5
 
@@ -18,11 +56,11 @@ export const requireConcurrentIndex: Rule = {
   severity: 'error',
   docs: {
     postgres: {
-      title: 'CREATE INDEX and DROP INDEX need CONCURRENTLY',
-      why: 'CREATE INDEX holds a SHARE lock that blocks every write until the index is built. DROP INDEX takes ACCESS EXCLUSIVE on the table, which also blocks reads. CONCURRENTLY avoids both.',
+      title: 'Building or dropping an index needs CONCURRENTLY',
+      why: 'CREATE INDEX holds a SHARE lock that blocks every write until the index is built. DROP INDEX takes ACCESS EXCLUSIVE on the table, which also blocks reads. CONCURRENTLY avoids both. ADD CONSTRAINT ... UNIQUE and PRIMARY KEY build an index as well, and hold ACCESS EXCLUSIVE while they do.',
       versionNotes: [
         'Applies to every supported release.',
-        'CONCURRENTLY cannot run inside a transaction block. Turn off the transaction wrapper of the migration tool for that file.',
+        'CONCURRENTLY cannot run inside a transaction block, which is reported too. Turn off the transaction wrapper of the migration tool for that file.',
         'A failed concurrent build leaves an INVALID index behind. Drop it and try again.',
         'Partitioned tables do not support CREATE INDEX CONCURRENTLY: create it ON ONLY the parent, build it concurrently on each partition and attach them.',
       ],
@@ -35,57 +73,152 @@ export const requireConcurrentIndex: Rule = {
     const transactionNote = ctx.inTransaction
       ? 'Move it out of the BEGIN ... COMMIT block, because CONCURRENTLY fails inside a transaction.'
       : 'Run it outside a transaction. Most migration tools need a per-file switch for that.';
-    return stmt.ops.flatMap((op): Finding[] => {
-      if (op.op === 'create_index' && !op.concurrently && !ctx.isNewTable(op.table)) {
-        const sql = shortSql(`${stmt.maskedText.replace(/\bINDEX\b/i, 'INDEX CONCURRENTLY')};`);
-        return [
-          {
-            offset: op.offset,
-            message: `CREATE INDEX on ${displayName(op.table)} blocks writes until the index is built.`,
-            reason: 'Without CONCURRENTLY, PostgreSQL holds a SHARE lock on the table for the whole build.',
-            lockImpact: {
-              level: 'SHARE',
-              blocksReads: false,
-              blocksWrites: true,
-              tableRewrite: false,
-              summary: 'SHARE lock: reads continue, INSERT / UPDATE / DELETE wait for the whole index build.',
-            },
-            safeRewriteGuide: {
-              summary: 'Build the index with CONCURRENTLY, in its own migration file.',
-              steps: [
-                transactionNote,
-                'If the build fails, drop the INVALID index with DROP INDEX CONCURRENTLY and run it again.',
-              ],
-              ...(sql ? { sql } : {}),
-            },
-          },
-        ];
-      }
-      if (op.op === 'drop_index' && !op.concurrently && !op.names.every((n) => ctx.isNewIndex(n))) {
-        return [
-          {
-            offset: op.offset,
-            message: `DROP INDEX ${op.names.map(displayName).join(', ')} blocks reads and writes on its table.`,
-            reason: 'Without CONCURRENTLY, PostgreSQL takes ACCESS EXCLUSIVE on the table and queues every other query behind it.',
-            lockImpact: {
-              level: 'ACCESS EXCLUSIVE',
-              blocksReads: true,
-              blocksWrites: true,
-              tableRewrite: false,
-              summary: 'ACCESS EXCLUSIVE lock: short once granted, but every query waits while it is queued behind a long transaction.',
-            },
-            safeRewriteGuide: {
-              summary: 'Drop the index with CONCURRENTLY, one index per statement.',
-              steps: [transactionNote],
-              sql: op.names.map((n) => `DROP INDEX CONCURRENTLY IF EXISTS ${q(n)};`).join('\n'),
-            },
-          },
-        ];
-      }
-      return [];
-    });
+    const findings: Finding[] = [];
+    for (const n of stmt.noTransaction) {
+      if (!ctx.inTransaction && !n.insideBlock) continue;
+      const where = n.insideBlock ? 'a DO block, which always runs in a transaction' : 'a transaction block';
+      findings.push({
+        offset: n.offset,
+        message: `${n.what} cannot run inside ${n.insideBlock ? 'a DO block' : 'a transaction block'}.`,
+        reason: `The statement stands in ${where}. PostgreSQL refuses it there with error 25001.`,
+        lockImpact: FAILS,
+        safeRewriteGuide: {
+          summary: 'Move the statement out of the transaction, into its own migration file.',
+          steps: [
+            n.insideBlock ? 'Write it as a plain statement outside of DO.' : 'Remove BEGIN and COMMIT around it, or move it to a file without them.',
+            'Turn off the transaction that the migration tool opens for this file.',
+          ],
+        },
+      });
+    }
+    return [...findings, ...stmt.ops.flatMap((op) => blockingIndex(op, stmt, ctx, transactionNote))];
   },
 };
+
+function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transactionNote: string): Finding[] {
+  const retry = 'If the build fails, drop the INVALID index with DROP INDEX CONCURRENTLY and run it again.';
+  if (op.op === 'create_index' && !op.concurrently && !ctx.isNewTable(op.table)) {
+    const at = stmt.tokens.findIndex((t) => t.text === 'INDEX');
+    const head = renderTokens(stmt.tokens.slice(0, at + 1));
+    const rest = head && renderTokens(stmt.tokens.slice(at + 1));
+    return [
+      {
+        offset: op.offset,
+        table: op.table,
+        message: `CREATE INDEX on ${displayName(op.table)} blocks writes until the index is built.`,
+        reason: 'Without CONCURRENTLY, PostgreSQL holds a SHARE lock on the table for the whole build.',
+        lockImpact: {
+          level: 'SHARE',
+          blocksReads: false,
+          blocksWrites: true,
+          tableRewrite: false,
+          summary: 'SHARE lock: reads continue, INSERT / UPDATE / DELETE wait for the whole index build.',
+        },
+        safeRewriteGuide: {
+          summary: 'Build the index with CONCURRENTLY, in its own migration file.',
+          steps: [rest ? 'Run the statement in sql.' : `Write CREATE INDEX CONCURRENTLY instead of CREATE INDEX in ${HIDDEN_STATEMENT}.`, transactionNote, retry],
+          ...(rest ? { sql: `${head} CONCURRENTLY ${rest};` } : {}),
+        },
+      },
+    ];
+  }
+  if (op.op === 'drop_index' && !op.concurrently && !op.names.every((n) => ctx.isNewIndex(n))) {
+    return [
+      {
+        offset: op.offset,
+        message: `DROP INDEX ${op.names.map(displayName).join(', ')} blocks reads and writes on its table.`,
+        reason: 'Without CONCURRENTLY, PostgreSQL takes ACCESS EXCLUSIVE on the table and queues every other query behind it.',
+        lockImpact: {
+          level: 'ACCESS EXCLUSIVE',
+          blocksReads: true,
+          blocksWrites: true,
+          tableRewrite: false,
+          summary: 'ACCESS EXCLUSIVE lock: short once granted, but every query waits while it is queued behind a long transaction.',
+        },
+        safeRewriteGuide: {
+          summary: 'Drop the index with CONCURRENTLY, one index per statement.',
+          steps: [transactionNote],
+          sql: op.names.map((n) => `DROP INDEX CONCURRENTLY IF EXISTS ${q(n)};`).join('\n'),
+        },
+      },
+    ];
+  }
+  if (op.op === 'reindex') {
+    const keyword = op.what === 'INDEX' || op.what === 'TABLE' || op.what === 'SCHEMA' ? op.what : undefined;
+    return [
+      {
+        offset: op.offset,
+        ...(op.what === 'TABLE' ? { table: op.name } : {}),
+        message: `REINDEX ${op.what} blocks writes, and reads that need the index, until it is done.`,
+        reason: 'Without CONCURRENTLY, PostgreSQL holds SHARE on the table and ACCESS EXCLUSIVE on each index while it is rebuilt.',
+        lockImpact: {
+          level: 'ACCESS EXCLUSIVE',
+          blocksReads: true,
+          blocksWrites: true,
+          tableRewrite: false,
+          summary: 'SHARE lock on the table and ACCESS EXCLUSIVE on its indexes for the whole rebuild.',
+        },
+        safeRewriteGuide: {
+          summary: 'Rebuild with CONCURRENTLY.',
+          steps: [transactionNote, 'If it fails, drop the leftover index that ends in _ccnew.'],
+          ...(keyword ? { sql: `REINDEX ${keyword} CONCURRENTLY ${q(op.name)};` } : {}),
+        },
+      },
+    ];
+  }
+  if (op.op !== 'add_constraint' || op.usingIndex || ctx.isNewTable(op.table)) return [];
+  if (op.kind !== 'unique' && op.kind !== 'primary' && op.kind !== 'exclude') return [];
+  const word = { unique: 'UNIQUE', primary: 'PRIMARY KEY', exclude: 'EXCLUDE' }[op.kind];
+  const finding = (safeRewriteGuide: SafeRewriteGuide): Finding[] => [
+    {
+      offset: op.offset,
+      table: op.table,
+      message: `Adding ${word} to ${displayName(op.table)} builds an index while blocking all access.`,
+      reason: 'ALTER TABLE holds ACCESS EXCLUSIVE while the index of the constraint is built.',
+      lockImpact: {
+        level: 'ACCESS EXCLUSIVE',
+        blocksReads: true,
+        blocksWrites: true,
+        tableRewrite: false,
+        summary: 'ACCESS EXCLUSIVE lock for the whole index build: reads and writes wait.',
+      },
+      safeRewriteGuide,
+    },
+  ];
+  if (op.kind === 'exclude' || op.columns.length === 0) {
+    return finding({
+      summary: 'There is no concurrent way to add an EXCLUDE constraint. Schedule it, or enforce the rule in new tables only.',
+      steps: ['Run it in a maintenance window with lock_timeout set.', 'For large tables, copy into a new table that has the constraint from the start.'],
+    });
+  }
+  const table = q(op.table);
+  const primary = op.kind === 'primary';
+  const name = op.name ? q(op.name) : objectName(op.table, primary ? '' : op.columns.join('_'), primary ? 'pkey' : '_key');
+  const attach = `ALTER TABLE ${table} ADD CONSTRAINT ${name} ${word} USING INDEX ${name};`;
+  const build = `CREATE UNIQUE INDEX CONCURRENTLY ${name} ON ${table} (${list(op.columns)});`;
+  // An existing key has to go in the same statement, and its name is not known here.
+  const replaces = primary && (stmt.ops.some((o) => o.op === 'drop_constraint') || (ctx.history.table(op.table)?.indexes.some((i) => i.kind === 'primary') ?? false));
+  const { steps, sql } = replaces
+    ? {
+        steps: [
+          `Build a unique index on (${list(op.columns)}) with CREATE UNIQUE INDEX CONCURRENTLY, under a new name.`,
+          `Then replace the old key in one statement: ALTER TABLE ${table} DROP CONSTRAINT <old key>, ADD CONSTRAINT <new index> PRIMARY KEY USING INDEX <new index>;`,
+        ],
+      }
+    : constraintSql(op, stmt, ctx, word, [build], [TIMEOUT, attach]);
+  return finding({
+    summary: 'Build the unique index with CONCURRENTLY, then attach it. The second step only takes a short lock.',
+    steps: [
+      ...steps,
+      transactionNote,
+      retry,
+      ...(primary
+        ? ['Every key column must already be NOT NULL. Otherwise the last step scans the table: see pg/not-null-without-not-valid.']
+        : []),
+    ],
+    ...(sql ? { sql } : {}),
+  });
+}
 
 // ------------------------------------------------------------------ 6
 
@@ -98,14 +231,15 @@ export const missingLockTimeout: Rule = {
     postgres: {
       title: 'Blocking DDL without lock_timeout can take the application down',
       why: 'A statement that waits for ACCESS EXCLUSIVE blocks every query that arrives after it, even plain SELECTs. One long-running transaction is then enough to exhaust the connection pool. With lock_timeout the migration gives up and can be retried.',
-      versionNotes: ['Applies to every supported release.', 'SET LOCAL only works inside a transaction block.', 'lock_timeout = 0 disables the timeout.'],
+      versionNotes: ['Applies to every supported release.', 'SET LOCAL only works inside a transaction block. Without BEGIN in the file it is reported as info, because the migration tool may open one.', 'lock_timeout = 0 disables the timeout.'],
       unsafe: 'ALTER TABLE users ADD COLUMN nickname text;',
       safe: `${TIMEOUT}\nALTER TABLE users ADD COLUMN nickname text;`,
       references: ['https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT', EXPLICIT_LOCKING],
     },
   },
   check(stmt, ctx) {
-    if (ctx.lockTimeoutSet) return [];
+    if (ctx.lockTimeoutSet === true) return [];
+    const maybe = ctx.lockTimeoutSet === 'maybe';
     const blocking = stmt.locks.filter(
       (l) => (l.lock === 'ACCESS EXCLUSIVE' || l.lock === 'SHARE ROW EXCLUSIVE') && !ctx.isNewTable(l.table),
     );
@@ -118,8 +252,12 @@ export const missingLockTimeout: Rule = {
     return [
       {
         offset: stmt.offset,
-        message: `${first.what} on ${displayName(first.table)} waits for a ${first.lock} lock without lock_timeout.`,
-        reason: `While it waits, every later ${exclusive ? 'query' : 'write'} on the table queues behind it. Later statements in this file have the same problem and need no separate fix.`,
+        table: first.table,
+        ...(maybe ? { severity: 'info' as const } : {}),
+        message: maybe
+          ? 'SET LOCAL lock_timeout has no effect unless the migration tool opens a transaction.'
+          : `${first.what} on ${displayName(first.table)} waits for ${article(first.lock)} lock without lock_timeout.`,
+        reason: `${maybe ? 'This file has no BEGIN. Outside of a transaction PostgreSQL ignores SET LOCAL. ' : ''}While it waits, every later ${exclusive ? 'query' : 'write'} on the table queues behind it. Later statements in this file have the same problem and need no separate fix.`,
         lockImpact: {
           level: first.lock === 'ACCESS EXCLUSIVE' ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE',
           blocksReads: exclusive,
@@ -133,8 +271,7 @@ export const missingLockTimeout: Rule = {
             `Put ${TIMEOUT} at the top of the file (SET LOCAL when the file opens its own transaction).`,
             'Retry with a pause after "canceling statement due to lock timeout".',
           ],
-          // The body of a DO block is one string literal, and masking it leaves nothing to show.
-          sql: [TIMEOUT, /^DO\b/i.test(stmt.maskedText) ? undefined : shortSql(`${stmt.maskedText};`)].filter(Boolean).join('\n'),
+          sql: TIMEOUT,
         },
       },
     ];
@@ -170,12 +307,14 @@ export const notNullWithoutNotValid: Rule = {
     return stmt.ops.flatMap((op): Finding[] => {
       if (op.op !== 'set_not_null') return [];
       if (ctx.isNewTable(op.table) || ctx.history.isProvenNotNull(op.table, op.column)) return [];
+      if (ctx.history.columnType(op.table, op.column)?.notNull) return [];
       const table = q(op.table);
       const column = q(op.column);
       const name = constraintName(op.table, op.column);
       return [
         {
           offset: op.offset,
+          table: op.table,
           message: `SET NOT NULL on ${displayName(op.table)}.${displayName(op.column)} scans the table while blocking all access.`,
           reason: 'No validated CHECK (column IS NOT NULL) constraint is visible before this statement, so PostgreSQL checks every row under ACCESS EXCLUSIVE.',
           lockImpact: {
@@ -260,41 +399,294 @@ export const alterColumnTypeRewrite: Rule = {
       const from = ctx.history.columnType(op.table, op.column);
       const safe = skipsRewrite(from, op.type, op.hasUsing ?? false);
       if (safe) return [];
-      const table = q(op.table);
-      const column = q(op.column);
-      const temp = q(`${op.column}_new`.slice(0, 63));
-      const old = q(`${op.column}_old`.slice(0, 63));
-      const type = renderType(op.type).toLowerCase();
+      const type = renderType(op.type, 'postgres');
       const certain = safe === false;
       return [
         {
           offset: op.offset,
+          table: op.table,
           severity: certain ? 'error' : 'warning',
           message: `Changing ${displayName(op.table)}.${displayName(op.column)} to ${type} ${certain ? 'rewrites' : 'can rewrite'} the table while blocking all access.`,
           reason: certain
             ? 'The change is not known to be binary compatible, so PostgreSQL rewrites the table and its indexes under ACCESS EXCLUSIVE.'
             : 'The old type is not visible here. PostgreSQL skips the rewrite only from a compatible type, for example a shorter varchar(n) or a numeric with the same scale.',
           lockImpact: certain ? REWRITE : { ...REWRITE, tableRewrite: 'possible' },
-          safeRewriteGuide: {
-            summary: 'Add a new column, backfill it in batches, then swap the names.',
+          safeRewriteGuide: expandContract(op, ctx, certain),
+        },
+      ];
+    });
+  },
+};
+
+/**
+ * A new column is only equal to the old one if writes that happen during the
+ * backfill reach it too, and if it gets back everything that was attached to
+ * the old one. verify/type-change.mjs runs this against real servers.
+ */
+function expandContract(op: Extract<DdlOp, { op: 'change_type' }>, ctx: RuleContext, certain: boolean): SafeRewriteGuide {
+  const table = q(op.table);
+  const column = q(op.column);
+  const type = renderType(op.type, 'postgres');
+  const compatible = certain ? [] : ['If the old type is compatible, keep the statement and add: -- lock-lint-ignore pg/alter-column-type-rewrite: <old type>'];
+  const known = ctx.history.columnType(op.table, op.column);
+  const primary = ctx.history.isPrimaryKey(op.table, op.column) ?? op.column.toLowerCase() === 'id';
+  if (primary || known?.autoIncrement) {
+    return {
+      summary: 'This column is, or looks like, the primary key. Plan the change as a project of its own. A plain column swap breaks inserts.',
+      steps: [
+        ...compatible,
+        'Renaming columns leaves the primary key, the sequence or identity, and all foreign keys on the old column.',
+        `What has to move, in this order: a synced copy of ${column}, a unique index built with CONCURRENTLY, NOT NULL, the sequence default, the primary key (ADD CONSTRAINT ... PRIMARY KEY USING INDEX), then each referencing table with its foreign key.`,
+        'For a small table, a maintenance window with the original statement is simpler and safer.',
+      ],
+    };
+  }
+  const base = `${op.table.split('.').at(-1)}_${op.column}`;
+  const fresh = q(`${op.column.slice(0, 59)}_new`);
+  const old = q(`${op.column.slice(0, 59)}_old`);
+  const sync = q(`${base.slice(0, 58)}_sync`);
+  const notNull = q(`${base.slice(0, 50)}_new_not_null`);
+  const indexes = ctx.history.indexesOn(op.table, op.column);
+  const indexSql = indexes.map(
+    (i) =>
+      `CREATE ${i.kind === 'unique' ? 'UNIQUE ' : ''}INDEX CONCURRENTLY ${q(`${(i.name ?? base).slice(0, 59)}_new`)} ON ${table} (${i.columns.map((c) => (c === op.column.toLowerCase() ? fresh : q(c))).join(', ')});`,
+  );
+  return {
+    summary: 'Sync the writes to a new column, backfill it, rebuild what the old one had, then swap the names in one transaction.',
+    steps: [
+      ...compatible,
+      'Follow template. Fill in every <...> first, and run it outside of a transaction. The trigger keeps rows in sync that are written during the backfill.',
+      'Do not skip the trigger, or the writes made during the backfill are lost at the swap.',
+      known
+        ? `Before the swap, ${fresh} needs the NOT NULL, DEFAULT and indexes that are in template, and by hand every foreign key, CHECK and view that uses ${column}. Partial and expression indexes need their WHERE or expression again.`
+        : `The table definition is not visible here. Look at \\d ${table}: before the swap, ${fresh} needs every index, UNIQUE constraint, foreign key, CHECK, NOT NULL and DEFAULT of ${column}, and views have to be created again. If ${column} is part of the primary key, this recipe is not enough.`,
+      `Drop ${old} in a later migration, once nothing reads it.`,
+    ],
+    template: [
+      TIMEOUT,
+      `ALTER TABLE ${table} ADD COLUMN ${fresh} ${type};`,
+      `CREATE FUNCTION ${sync}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.${fresh} := NEW.${column}; RETURN NEW; END $$;`,
+      `CREATE TRIGGER ${sync} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${sync}();`,
+      '-- repeat for each range up to the highest key at this point, and commit after each one:',
+      `UPDATE ${table} SET ${fresh} = ${column}::${type} WHERE <primary key> BETWEEN <first id> AND <last id>;`,
+      '-- must return 0:',
+      `SELECT count(*) FROM ${table} WHERE ${column} IS NOT NULL AND ${fresh} IS NULL;`,
+      ...(known && !known.notNull
+        ? []
+        : [
+            ...(known ? [] : ['-- only if the old column is NOT NULL:']),
+            `ALTER TABLE ${table} ADD CONSTRAINT ${notNull} CHECK (${fresh} IS NOT NULL) NOT VALID;`,
+            `ALTER TABLE ${table} VALIDATE CONSTRAINT ${notNull};`,
+            `ALTER TABLE ${table} ALTER COLUMN ${fresh} SET NOT NULL;`,
+            `ALTER TABLE ${table} DROP CONSTRAINT ${notNull};`,
+          ]),
+      ...(known && !known.hasDefault ? [] : [`ALTER TABLE ${table} ALTER COLUMN ${fresh} SET DEFAULT <default of the old column>;`]),
+      ...(known ? indexSql : [`CREATE INDEX CONCURRENTLY <index name> ON ${table} (<same columns, with ${fresh}>); -- for each index on the old column`]),
+      'BEGIN;',
+      `DROP TRIGGER ${sync} ON ${table};`,
+      `DROP FUNCTION ${sync}();`,
+      `ALTER TABLE ${table} ALTER COLUMN ${column} DROP NOT NULL; -- new rows no longer fill it`,
+      `ALTER TABLE ${table} RENAME COLUMN ${column} TO ${old};`,
+      `ALTER TABLE ${table} RENAME COLUMN ${fresh} TO ${column};`,
+      'COMMIT;',
+    ].join('\n'),
+  };
+}
+
+// ------------------------------------------------------------------ 14
+
+type Rewrite = Extract<DdlOp, { op: 'rewrite' }>;
+
+export const tableRewrite: Rule = {
+  id: 'pg/table-rewrite',
+  dialects: ['postgres'],
+  severity: 'error',
+  docs: {
+    postgres: {
+      title: 'The statement rewrites a table while blocking reads and writes',
+      why: 'ADD COLUMN is instant only when the default is the same for every row. With a volatile default, a serial or identity column, or a stored generated column, PostgreSQL writes every row again under ACCESS EXCLUSIVE. VACUUM FULL, CLUSTER, SET LOGGED / UNLOGGED, SET TABLESPACE and REFRESH MATERIALIZED VIEW do the same. lock_timeout does not help, because it only limits the wait for the lock.',
+      versionNotes: [
+        'Volatile: gen_random_uuid(), random(), clock_timestamp(), nextval(). Not volatile: now(), CURRENT_TIMESTAMP and constants.',
+        'A function that this linter does not know is reported as a warning.',
+        'PostgreSQL 18+ can add a VIRTUAL generated column without a rewrite.',
+      ],
+      unsafe: 'ALTER TABLE users ADD COLUMN public_id uuid DEFAULT gen_random_uuid();',
+      safe: [
+        'ALTER TABLE users ADD COLUMN public_id uuid;',
+        'ALTER TABLE users ALTER COLUMN public_id SET DEFAULT gen_random_uuid();',
+        '-- then fill the existing rows in batches',
+      ].join('\n'),
+      references: [ALTER_DOC, 'https://www.postgresql.org/docs/current/sql-vacuum.html', 'https://www.postgresql.org/docs/current/sql-refreshmaterializedview.html'],
+    },
+  },
+  check(stmt, ctx) {
+    return stmt.ops.flatMap((op): Finding[] => {
+      if (op.op !== 'rewrite' || ctx.isNewTable(op.table)) return [];
+      if (op.kind === 'domain' && !ctx.history.isConstrainedDomain(op.what)) return [];
+      const unknown = op.kind === 'unknown-default';
+      const added = op.column !== undefined && op.kind !== 'stored-column' ? `ADD COLUMN ${displayName(op.column)}` : undefined;
+      const target = op.table ? displayName(op.table) : 'every table';
+      const cause = {
+        'volatile-default': 'The default is volatile: each row gets its own value, so PostgreSQL writes all rows.',
+        'unknown-default': 'The default calls a function that this linter does not know. If it is volatile, PostgreSQL writes all rows.',
+        sequence: 'Each existing row gets its own number, so PostgreSQL writes all rows.',
+        'stored-column': 'The value is computed and stored for every existing row.',
+        domain: 'The domain has a constraint, and PostgreSQL checks it by writing all rows.',
+        'vacuum-full': 'VACUUM FULL copies the table into a new file.',
+        cluster: 'CLUSTER copies the table in index order.',
+        storage: `${op.what} copies the table into a new file.`,
+        refresh: 'Without CONCURRENTLY, the view is locked for the whole query.',
+      }[op.kind];
+      return [
+        {
+          offset: op.offset,
+          table: op.table,
+          ...(unknown ? { severity: 'warning' as const } : {}),
+          message: `${added ?? op.what} ${added ? `with ${op.kind === 'domain' ? 'a constrained domain' : op.what} ` : ''}${unknown ? 'can rewrite' : 'rewrites'} ${target} while blocking all access.`,
+          reason: cause,
+          lockImpact: unknown ? { ...REWRITE, tableRewrite: 'possible' } : REWRITE,
+          safeRewriteGuide: rewriteGuide(op, stmt),
+        },
+      ];
+    });
+  },
+};
+
+function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
+  const table = q(op.table);
+  const column = q(op.column ?? '');
+  const backfill = [
+    `Fill the existing rows in primary-key ranges, committing each batch: UPDATE ${table} SET ${column} = DEFAULT WHERE ${column} IS NULL AND <primary key> BETWEEN <first id> AND <last id>;`,
+    ...(op.notNull ? ['Then add NOT NULL as pg/not-null-without-not-valid describes.'] : []),
+  ];
+  const add = (type: string): string => `ALTER TABLE ${table} ADD COLUMN ${column} ${type};`;
+  switch (op.kind) {
+    case 'volatile-default':
+    case 'unknown-default': {
+      const value = hasCollation(stmt) ? undefined : source(stmt, op.defaultRange);
+      const type = renderType(op.type!, 'postgres');
+      return {
+        summary: 'Add the column without a default, set the default for new rows, then fill the old rows in batches.',
+        steps: [
+          value ? 'Run the statements in sql.' : `Add ${column} without DEFAULT, then set the default with ALTER COLUMN ${column} SET DEFAULT <your default>.`,
+          ...backfill,
+          ...(op.kind === 'unknown-default'
+            ? ['If the function is STABLE or IMMUTABLE, keep the statement and add: -- lock-lint-ignore pg/table-rewrite: <function> is stable']
+            : []),
+        ],
+        ...(value ? { sql: [TIMEOUT, add(type), `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT ${value};`].join('\n') } : {}),
+      };
+    }
+    case 'sequence': {
+      const integer = { smallserial: 'smallint', bigserial: 'bigint', serial: 'integer' }[op.type!.base] ?? renderType(op.type!, 'postgres');
+      const sequence = objectName(op.table, op.column ?? '', '_seq');
+      return {
+        summary: 'Add a plain integer column, attach a sequence for new rows, then number the old rows in batches.',
+        steps: ['Run the statements in sql.', ...backfill],
+        sql: [
+          TIMEOUT,
+          add(integer),
+          `CREATE SEQUENCE ${sequence} OWNED BY ${table}.${column};`,
+          `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT nextval('${sequence.replaceAll("'", "''")}');`,
+        ].join('\n'),
+      };
+    }
+    case 'stored-column':
+      return {
+        summary: 'Use a plain column that a trigger fills, compute the value in a view, or use a VIRTUAL column on PostgreSQL 18.',
+        steps: [
+          'PostgreSQL 18+: GENERATED ALWAYS AS (...) VIRTUAL adds the column without a rewrite.',
+          'Older versions: add a nullable column, fill it for new rows with a BEFORE INSERT OR UPDATE trigger, and backfill the old rows in batches.',
+        ],
+      };
+    case 'domain':
+      return {
+        summary: 'Use the base type of the domain, and add its constraint with NOT VALID and VALIDATE CONSTRAINT.',
+        steps: ['Add the column with the plain type.', 'Add the condition of the domain as a CHECK constraint, as pg/constraint-without-not-valid describes.'],
+      };
+    case 'refresh':
+      return {
+        summary: 'Refresh with CONCURRENTLY, so that the view stays readable.',
+        steps: ['The view needs a unique index on plain columns that covers all rows, and must have been filled once.', 'It is slower, and only one refresh can run at a time.'],
+        sql: `REFRESH MATERIALIZED VIEW CONCURRENTLY ${table};`,
+      };
+    case 'vacuum-full':
+    case 'cluster':
+      return {
+        summary: 'Use pg_repack or pg_squeeze, which rebuild the table with only short locks. A plain VACUUM is often enough.',
+        steps: [
+          'Plain VACUUM makes the space reusable and blocks neither reads nor writes. Run it outside of a transaction.',
+          `To give space back to the system: pg_repack --table=<table>${op.kind === 'cluster' ? ' --order-by=<columns>' : ''}.`,
+        ],
+        sql: `VACUUM (ANALYZE)${op.table ? ` ${table}` : ''};`,
+      };
+    case 'storage':
+      return {
+        summary: 'Schedule it in a maintenance window, or move the data with pg_repack.',
+        steps: [
+          ...(op.what === 'SET TABLESPACE' ? ['pg_repack --tablespace=<name> moves a table with only short locks.'] : []),
+          'For a small table, set lock_timeout and run the statement in a quiet period.',
+        ],
+      };
+  }
+}
+
+// ------------------------------------------------------------------ 15
+
+export const constraintWithoutNotValid: Rule = {
+  id: 'pg/constraint-without-not-valid',
+  dialects: ['postgres'],
+  severity: 'error',
+  docs: {
+    postgres: {
+      title: 'ADD FOREIGN KEY or CHECK without NOT VALID checks every row under a lock',
+      why: 'A new foreign key holds SHARE ROW EXCLUSIVE on both tables while all rows are compared, so writes to both of them wait. A new CHECK scans the table under ACCESS EXCLUSIVE. With NOT VALID only new rows are checked at first, and VALIDATE CONSTRAINT reads the old ones under a weak lock.',
+      versionNotes: ['Applies to every supported release.', 'Foreign keys on partitioned tables accept NOT VALID from PostgreSQL 18.'],
+      unsafe: 'ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id);',
+      safe: [
+        'ALTER TABLE orders ADD CONSTRAINT orders_user_fk FOREIGN KEY (user_id) REFERENCES users (id) NOT VALID;',
+        'ALTER TABLE orders VALIDATE CONSTRAINT orders_user_fk;',
+      ].join('\n'),
+      references: [ALTER_DOC, EXPLICIT_LOCKING],
+    },
+  },
+  check(stmt, ctx) {
+    return stmt.ops.flatMap((op): Finding[] => {
+      if (op.op !== 'add_constraint' || op.notValid || ctx.isNewTable(op.table)) return [];
+      if (op.kind !== 'foreign' && op.kind !== 'check' && op.kind !== 'not_null') return [];
+      const foreign = op.kind === 'foreign';
+      const word = foreign ? 'FOREIGN KEY' : op.kind === 'check' ? 'CHECK' : 'NOT NULL';
+      const table = q(op.table);
+      const name = op.name ? q(op.name) : objectName(op.table, op.columns.join('_') || 'row', foreign ? '_fkey' : op.kind === 'check' ? '_check' : '_not_null');
+      const written = source(stmt, op.definition);
+      const definition = written && (foreign && op.inlineColumn !== undefined ? `FOREIGN KEY (${q(op.inlineColumn)}) ${written}` : written);
+      const validate = `ALTER TABLE ${table} VALIDATE CONSTRAINT ${name};`;
+      const guide = definition
+        ? constraintSql(op, stmt, ctx, word, [TIMEOUT, `ALTER TABLE ${table} ADD CONSTRAINT ${name} ${definition} NOT VALID;`], [validate])
+        : {
             steps: [
-              `Add ${temp} and deploy code (or a trigger) that writes both columns.`,
-              'Backfill in primary-key ranges, committing each batch. Cast the value where the types need it.',
-              `Swap the names in one short transaction and drop ${old} in a later migration.`,
-              ...(certain
-                ? []
-                : ['If the old type is compatible, keep the statement and add: -- lock-lint-ignore pg/alter-column-type-rewrite: <old type>']),
+              ...(op.inlineColumn !== undefined ? [`First add ${q(op.inlineColumn)} without ${word}, in its own statement.`] : []),
+              `Add NOT VALID at the end of ${HIDDEN_STATEMENT}. Then run: ALTER TABLE ${table} VALIDATE CONSTRAINT <constraint name>;`,
             ],
-            sql: [
-              TIMEOUT,
-              `ALTER TABLE ${table} ADD COLUMN ${temp} ${type};`,
-              '-- repeat for each primary-key range:',
-              `UPDATE ${table} SET ${temp} = ${column}::${type} WHERE id BETWEEN 1 AND 10000;`,
-              'BEGIN;',
-              `ALTER TABLE ${table} RENAME COLUMN ${column} TO ${old};`,
-              `ALTER TABLE ${table} RENAME COLUMN ${temp} TO ${column};`,
-              'COMMIT;',
-            ].join('\n'),
+          };
+      return [
+        {
+          offset: op.offset,
+          table: op.table,
+          message: foreign
+            ? `ADD FOREIGN KEY on ${displayName(op.table)} blocks writes to it and to ${displayName(op.references ?? '')} while all rows are checked.`
+            : `ADD ${word} on ${displayName(op.table)} scans the table while blocking all access.`,
+          reason: `Without NOT VALID, PostgreSQL checks every existing row under the lock of ALTER TABLE.`,
+          lockImpact: foreign
+            ? { level: 'SHARE ROW EXCLUSIVE', blocksReads: false, blocksWrites: true, tableRewrite: false, summary: 'SHARE ROW EXCLUSIVE lock on both tables for the whole check: writes wait.' }
+            : { level: 'ACCESS EXCLUSIVE', blocksReads: true, blocksWrites: true, tableRewrite: false, summary: 'ACCESS EXCLUSIVE lock for a full table scan: reads and writes wait.' },
+          safeRewriteGuide: {
+            summary: 'Add the constraint NOT VALID, then validate it in a separate transaction.',
+            steps: [
+              ...guide.steps,
+              'VALIDATE CONSTRAINT lets reads and writes continue. It fails when an old row breaks the rule, so clean the data first.',
+            ],
+            ...(guide.sql ? { sql: guide.sql } : {}),
           },
         },
       ];

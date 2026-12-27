@@ -1,5 +1,8 @@
+import type { Token } from './parser/lexer.js';
+
 export type Dialect = 'mysql' | 'postgres';
 export type Severity = 'error' | 'warning' | 'info';
+export type Verdict = 'safe' | 'unchecked' | 'unsafe';
 export type LintMode = 'migration' | 'query';
 
 export type LockLevel =
@@ -28,10 +31,13 @@ export interface SafeRewriteGuide {
   /** Ordered, concrete instructions. */
   steps: string[];
   /**
-   * SQL to use instead. String literals from the input are masked as '***',
-   * because diagnostics end up in CI logs and in model context.
+   * Complete SQL that can run as it is. It never holds a stand-in for a value:
+   * a statement with string literals is described in steps instead, because the
+   * literals must not reach CI logs or model context.
    */
   sql?: string;
+  /** SQL with <placeholders> to fill in. Does not run until they are replaced. */
+  template?: string;
 }
 
 export interface Diagnostic {
@@ -53,6 +59,12 @@ export interface LintResult {
   /** Version the rules were evaluated against. */
   version: string;
   statements: number;
+  /**
+   * safe: every statement was checked and nothing blocks or fails.
+   * unchecked: nothing was found, but a part of the file has no rule.
+   * unsafe: at least one error or warning.
+   */
+  verdict: Verdict;
   diagnostics: Diagnostic[];
 }
 
@@ -77,12 +89,28 @@ export interface ColumnType {
   unsigned?: boolean;
   charset?: string;
   collate?: string;
-  /** Only tracked for MySQL, where MODIFY restates it. */
   notNull?: boolean;
+  hasDefault?: boolean;
+  generated?: 'STORED' | 'VIRTUAL';
+  autoIncrement?: boolean;
+}
+
+export type IndexKind = 'index' | 'unique' | 'primary' | 'fulltext' | 'spatial';
+
+export interface IndexDef {
+  name?: string;
+  kind: IndexKind;
+  /** Plain columns, lower case. */
+  columns: string[];
+  /** Has a part that is an expression. */
+  functional?: boolean;
 }
 
 export type MysqlDdlClass =
+  /** No table lock, whatever the clause. */
   | 'metadata'
+  /** As cheap as metadata, but the server refuses ALGORITHM=INSTANT for it. */
+  | 'metadata-inplace'
   | 'instant'
   | 'online'
   | 'online-rebuild'
@@ -92,6 +120,11 @@ export type MysqlDdlClass =
 
 export type PgLock = 'ACCESS EXCLUSIVE' | 'SHARE ROW EXCLUSIVE' | 'SHARE UPDATE EXCLUSIVE' | 'SHARE';
 
+export interface SourceRange {
+  start: number;
+  end: number;
+}
+
 interface OpBase {
   /** Offset of the clause in the source file. */
   offset: number;
@@ -99,7 +132,19 @@ interface OpBase {
 
 export type DdlOp = OpBase &
   (
-    | { op: 'create_table'; table: string; ifNotExists: boolean; columns: Map<string, ColumnType>; charset?: string }
+    | {
+        op: 'create_table';
+        table: string;
+        /** The table may have existed before: IF NOT EXISTS, or created inside a DO block. */
+        ifNotExists: boolean;
+        temporary?: boolean;
+        /** Undefined when the statement does not list them, for example CREATE TABLE ... AS. */
+        columns?: Map<string, ColumnType>;
+        indexes?: IndexDef[];
+        charset?: string;
+        compressed?: boolean;
+      }
+    | { op: 'create_domain'; name: string; constrained: boolean }
     | { op: 'drop_table'; tables: string[] }
     | { op: 'rename_table'; from: string; to: string }
     | {
@@ -108,8 +153,10 @@ export type DdlOp = OpBase &
         column: string;
         type?: ColumnType;
         position?: ColumnPosition;
-        generated?: 'STORED' | 'VIRTUAL';
-        autoIncrement?: boolean;
+        /** Source range of FIRST / AFTER x. */
+        positionRange?: SourceRange;
+        /** DEFAULT (expression) in MySQL. */
+        expressionDefault?: boolean;
       }
     | { op: 'drop_column'; table: string; column: string }
     | { op: 'rename_column'; table: string; column: string; to: string }
@@ -125,13 +172,51 @@ export type DdlOp = OpBase &
       }
     | { op: 'convert_charset'; table: string; charset?: string }
     | { op: 'set_not_null'; table: string; column: string }
-    | { op: 'add_constraint'; table: string; name?: string; notValid: boolean; provesNotNull?: string }
+    | {
+        op: 'add_constraint';
+        table: string;
+        name?: string;
+        kind: 'foreign' | 'check' | 'unique' | 'primary' | 'exclude' | 'not_null';
+        columns: string[];
+        notValid: boolean;
+        /** UNIQUE / PRIMARY KEY USING INDEX. */
+        usingIndex?: boolean;
+        /** Table that a foreign key points to. */
+        references?: string;
+        /** Column that the clause adds together with the constraint. */
+        inlineColumn?: string;
+        /** Source range of the definition, without CONSTRAINT <name>. */
+        definition?: SourceRange;
+        provesNotNull?: string;
+      }
     | { op: 'validate_constraint'; table: string; name: string }
     | { op: 'drop_constraint'; table: string; name: string }
-    | { op: 'create_index'; table: string; name?: string; concurrently: boolean; expressions: string[] }
+    | { op: 'create_index'; table: string; name?: string; concurrently: boolean; expressions: string[]; index?: IndexDef }
     | { op: 'drop_index'; names: string[]; concurrently: boolean }
+    /** PostgreSQL rewrite or rebuild under a lock that blocks reads. */
+    | {
+        op: 'rewrite';
+        table: string;
+        kind:
+          | 'volatile-default'
+          | 'unknown-default'
+          | 'sequence'
+          | 'stored-column'
+          | 'domain'
+          | 'vacuum-full'
+          | 'cluster'
+          | 'storage'
+          | 'refresh';
+        /** What the user wrote, in keywords only. */
+        what: string;
+        column?: string;
+        type?: ColumnType;
+        defaultRange?: SourceRange;
+        notNull?: boolean;
+      }
+    | { op: 'reindex'; what: string; name: string }
     /** MySQL ALTER action that needs no rule of its own beyond the online-DDL class. */
-    | { op: 'mysql_other'; label: string; class: MysqlDdlClass }
+    | { op: 'mysql_other'; label: string; class: MysqlDdlClass; index?: IndexDef; dropsIndex?: string; compressed?: boolean }
   );
 
 export type QueryFact = OpBase &
@@ -153,13 +238,27 @@ export type QueryFact = OpBase &
 
 export type SessionEffect =
   | { effect: 'begin' }
-  | { effect: 'end' }
+  | { effect: 'end'; rollback?: boolean }
+  | { effect: 'rollback_to' }
+  /** USE, or a new search_path. Undefined: back to the default. */
+  | { effect: 'schema'; name: string | undefined; local: boolean }
   | { effect: 'lock_timeout'; enabled: boolean; local: boolean }
   | { effect: 'foreign_key_checks'; enabled: boolean };
 
 export interface MysqlClause {
   algorithm?: 'DEFAULT' | 'INSTANT' | 'INPLACE' | 'COPY';
   lock?: 'DEFAULT' | 'NONE' | 'SHARED' | 'EXCLUSIVE';
+}
+
+export interface MysqlAlter {
+  table: string;
+  clause: MysqlClause;
+  /** Decides how ALGORITHM and LOCK are written. */
+  style: 'alter' | 'index' | 'optimize';
+  /** Everything before the first action. For CREATE INDEX all of it except ALGORITHM and LOCK. */
+  head: SourceRange;
+  /** Actions without the ALGORITHM and LOCK ones. */
+  parts: SourceRange[];
 }
 
 /** Dialect-independent view of one statement. Rules only ever see this. */
@@ -173,10 +272,13 @@ export interface Statement {
   session: SessionEffect[];
   /** Existing tables on which the statement takes a blocking lock (PostgreSQL). */
   locks: { table: string; lock: PgLock; what: string }[];
-  /** Set for MySQL ALTER TABLE. */
-  mysqlAlter?: { table: string; clause: MysqlClause };
-  /** Source of the statement with literals masked and comments removed. */
-  maskedText: string;
+  /** Set for MySQL ALTER TABLE, CREATE INDEX, DROP INDEX and OPTIMIZE TABLE. */
+  mysqlAlter?: MysqlAlter;
+  tokens: Token[];
   /** Problems found while adapting, for example dynamic SQL in a DO block. */
   unanalyzed: { offset: number; reason: string }[];
+  /** Valid parts that no rule looks at. Reported, so that they do not pass for safe. */
+  unchecked: { offset: number; what: string }[];
+  /** Commands that the server refuses inside a transaction block. */
+  noTransaction: { offset: number; what: string; insideBlock: boolean }[];
 }

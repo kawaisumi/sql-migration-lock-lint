@@ -1,23 +1,28 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { statSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
 import { MAX_INPUT_LENGTH } from 'sql-migration-lock-lint-core';
+import { decode as decodeText, LintFailure, readSqlText, walkSqlFiles } from 'sql-migration-lock-lint-core/node';
 
 /** An expected failure that is shown without a stack trace. Exit code 2. */
 export class UsageError extends Error {}
 
-const SKIPPED_DIRECTORIES = new Set(['node_modules', '.git']);
-
-/** Path for messages and reports: relative, forward slashes, no control characters. */
+/** Path for messages and reports: relative, forward slashes, no invisible characters. */
 export function displayPath(path: string, cwd = process.cwd()): string {
   const rel = relative(cwd, path) || path;
-  const shown = rel.startsWith('..') ? path : rel;
-  // eslint-disable-next-line no-control-regex
-  return shown.split(sep).join('/').replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '?');
+  const shown = (rel.startsWith('..') ? path : rel).split(sep).join('/').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?');
+  // GitHub Actions runs log lines that start with "::" as commands.
+  return shown.startsWith(':') ? `./${shown}` : shown;
 }
 
-/** .sql files in natural order (V2 before V10), so earlier migrations are seen first. */
-export function collectFiles(targets: string[]): string[] {
+export interface Inputs {
+  files: string[];
+  /** Links inside a directory that were not followed. */
+  links: string[];
+}
+
+export function collectFiles(targets: string[]): Inputs {
   const files = new Set<string>();
+  const links: string[] = [];
   for (const target of targets) {
     let isDirectory: boolean;
     try {
@@ -29,47 +34,42 @@ export function collectFiles(targets: string[]): string[] {
       files.add(target);
       continue;
     }
-    const found: string[] = [];
-    const visit = (dir: string): void => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        const path = join(dir, entry.name);
-        // Symbolic links are not followed: they can loop or leave the directory.
-        if (entry.isDirectory()) {
-          if (!SKIPPED_DIRECTORIES.has(entry.name)) visit(path);
-        } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.sql')) found.push(path);
-      }
-    };
-    visit(target);
-    if (found.length === 0) throw new UsageError(`No .sql files in ${displayPath(target)}.`);
-    const collator = new Intl.Collator('en', { numeric: true });
-    for (const f of found.sort((a, b) => collator.compare(a, b))) files.add(f);
+    const tree = walkSqlFiles(target);
+    if (tree.files.length + tree.links.length === 0) throw new UsageError(`No .sql files in ${displayPath(target)}.`);
+    for (const f of tree.files) files.add(f);
+    links.push(...tree.links);
   }
-  return [...files];
+  return { files: [...files], links };
 }
 
-export function readSqlFile(path: string): string {
-  let fd: number;
+/** The files of a migration directory that come before the first checked file. */
+export function earlierFiles(directory: string, targets: string[]): string[] {
+  const { files } = collectFiles([directory]);
+  const checked = new Set(targets.map((t) => resolve(t)));
+  const first = files.findIndex((f) => checked.has(resolve(f)));
+  if (first === -1) throw new UsageError(`--history ${displayPath(directory)} does not contain the checked file.`);
+  return files.slice(0, first);
+}
+
+function guarded<T>(name: string, run: () => T): T {
   try {
-    // O_NONBLOCK keeps a named pipe from hanging the process.
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-  } catch {
-    throw new UsageError(`Cannot open ${displayPath(path)}.`);
+    return run();
+  } catch (e) {
+    if (e instanceof LintFailure) throw new UsageError(`Cannot read ${name}. ${e.message}`);
+    throw e;
   }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new UsageError(`${displayPath(path)} is not a regular file.`);
-    if (stat.size > MAX_INPUT_LENGTH * 4) throw new UsageError(`${displayPath(path)} is too large.`);
-    return decode(readFileSync(fd), displayPath(path));
-  } finally {
-    closeSync(fd);
-  }
+}
+
+export function readSqlFile(path: string, maxBytes = MAX_INPUT_LENGTH * 4): string {
+  const name = displayPath(path);
+  return checkLength(guarded(name, () => readSqlText(path, maxBytes)), name);
 }
 
 export function decode(data: Buffer, name: string): string {
-  if ((data[0] === 0xff && data[1] === 0xfe) || (data[0] === 0xfe && data[1] === 0xff)) {
-    throw new UsageError(`${name} is UTF-16. Convert it to UTF-8.`);
-  }
-  const text = data.toString('utf8');
+  return checkLength(guarded(name, () => decodeText(data)), name);
+}
+
+function checkLength(text: string, name: string): string {
   if (text.length > MAX_INPUT_LENGTH) throw new UsageError(`${name} is too large.`);
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  return text;
 }

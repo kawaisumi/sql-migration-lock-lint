@@ -1,17 +1,21 @@
 /*
- * Compares the linter with real PostgreSQL servers: table rewrites, lock
- * levels, and whether every SQL suggestion runs.
+ * Compares the linter with real PostgreSQL servers: table rewrites, scans of
+ * the table under a lock that blocks writes, lock levels, and whether every SQL
+ * suggestion runs.
  *
  * node verify/postgres.mjs [version ...]
  */
 import { initialize, lint, SchemaHistory } from '../packages/core/dist/index.js';
-import { docker, withContainer } from './docker.mjs';
+import { docker, inBatches, POSTGRES, withContainer } from './docker.mjs';
 
 const VERSIONS = ['14', '15', '16', '17', '18'];
 const CREATE = `CREATE TABLE u (id int PRIMARY KEY);
+CREATE DOMAIN positive AS int CHECK (value > 0);
+CREATE DOMAIN plain AS int;
 CREATE TABLE t (id int PRIMARY KEY, a varchar(50), b int, c numeric(10,2), d text, e timestamp, f int REFERENCES u (id));`;
-const SETUP = `DROP TABLE IF EXISTS t, t2, u CASCADE; ${CREATE} CREATE INDEX ta ON t (a); CREATE INDEX tb ON t (b);
+const SETUP = `DROP TABLE IF EXISTS t, t2, t3, u CASCADE; DROP DOMAIN IF EXISTS positive, plain; DROP SEQUENCE IF EXISTS t_z_seq; ${CREATE} CREATE INDEX ta ON t (a); CREATE INDEX tb ON t (b);
 ALTER TABLE t ADD CONSTRAINT nn CHECK (d IS NOT NULL) NOT VALID;
+INSERT INTO u SELECT generate_series(1, 200);
 INSERT INTO t SELECT g, 'x', g, g, 'x', now(), NULL FROM generate_series(1, 200) g;`;
 
 const STATEMENTS = [
@@ -47,16 +51,52 @@ const STATEMENTS = [
   'DROP TABLE t',
   'CREATE INDEX i ON t (b)',
   'DROP INDEX ta',
+  'ALTER TABLE t ADD z uuid DEFAULT gen_random_uuid()',
+  'ALTER TABLE t ADD z float DEFAULT random()',
+  'ALTER TABLE t ADD z timestamptz DEFAULT now()',
+  'ALTER TABLE t ADD z timestamptz DEFAULT clock_timestamp()',
+  'ALTER TABLE t ADD z text DEFAULT md5(random()::text)',
+  "ALTER TABLE t ADD z timestamptz DEFAULT now() + interval '1 day'",
+  "ALTER TABLE t ADD z jsonb NOT NULL DEFAULT '{}'",
+  'ALTER TABLE t ADD z int[] DEFAULT ARRAY[1, 2]',
+  'ALTER TABLE t ADD z text DEFAULT CURRENT_USER',
+  'ALTER TABLE t ADD z bigserial',
+  'ALTER TABLE t ADD z int GENERATED ALWAYS AS IDENTITY',
+  'ALTER TABLE t ADD z int GENERATED ALWAYS AS (b + 1) STORED',
+  'ALTER TABLE t ADD z positive',
+  'ALTER TABLE t ADD z positive DEFAULT 5',
+  'ALTER TABLE t ADD z plain',
+  'ALTER TABLE t ADD z int UNIQUE',
+  'ALTER TABLE t ADD z int REFERENCES u (id)',
+  'ALTER TABLE t ADD z int DEFAULT 1 REFERENCES u (id)',
+  'ALTER TABLE t ADD z int DEFAULT 1 CHECK (z > 0)',
+  'ALTER TABLE t ADD CHECK (b > 0)',
+  'ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES u (id)',
+  'ALTER TABLE t ADD UNIQUE (b)',
+  'ALTER TABLE t ADD CONSTRAINT x EXCLUDE USING btree (b WITH =)',
+  'ALTER TABLE t DROP CONSTRAINT t_pkey, ADD PRIMARY KEY (b)',
+  'ALTER TABLE t SET UNLOGGED',
+  'ALTER TABLE t REPLICA IDENTITY FULL',
+  'CLUSTER t USING ta',
+  'REINDEX TABLE t',
+  'REINDEX INDEX ta',
+  'CREATE UNIQUE INDEX i ON t (b)',
+  'CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()',
+  'CREATE POLICY y ON t USING (true)',
+  'CREATE TABLE t3 (id int REFERENCES t (id))',
+  'LOCK TABLE t IN SHARE MODE',
 ];
 const BLOCKING = ['AccessExclusiveLock', 'ShareRowExclusiveLock'];
 
 const PROBE = `CREATE OR REPLACE FUNCTION probe(q text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE t oid := 't'::regclass; o oid := pg_relation_filenode('t'); l text;
+  scans bigint := pg_stat_get_xact_numscans('t'::regclass);
 BEGIN
   BEGIN
     EXECUTE q;
     SELECT string_agg(DISTINCT mode, ',') INTO l FROM pg_locks WHERE pid = pg_backend_pid() AND relation = t;
-    RAISE EXCEPTION 'R|%|%', CASE WHEN o IS DISTINCT FROM pg_relation_filenode(t) AND q !~ '^(TRUNCATE|DROP TABLE)' THEN 'rewrite' ELSE 'keep' END, l;
+    RAISE EXCEPTION 'R|%|%|%', CASE WHEN o IS DISTINCT FROM pg_relation_filenode(t) AND q !~ '^(TRUNCATE|DROP TABLE)' THEN 'rewrite' ELSE 'keep' END, l,
+      CASE WHEN pg_stat_get_xact_numscans(t) > scans THEN 'scan' ELSE 'no scan' END;
   EXCEPTION WHEN raise_exception THEN RETURN sqlerrm;
   END;
 END $$;`;
@@ -74,17 +114,25 @@ function check(version, name) {
 
   const problems = [];
   let checks = 0;
-  const out = psql(STATEMENTS.map((s) => `SELECT probe('${s}');`).join('\n')).stdout.trim().split('\n');
+  const out = psql(STATEMENTS.map((s) => `SELECT probe($q$${s}$q$);`).join('\n')).stdout.trim().split('\n');
   STATEMENTS.forEach((sql, i) => {
-    const [, rewrite, locks = ''] = out[i].split('|');
+    const [, rewrite, locks = '', scan] = out[i].split('|');
+    if (scan === undefined) throw new Error(`${sql}: ${out[i]}`);
     const { diagnostics } = lint(sql, options());
     const has = (rule) => diagnostics.some((d) => d.ruleId === rule);
     const expectations = [
-      ['pg/alter-column-type-rewrite', rewrite === 'rewrite'],
-      ['pg/require-concurrent-index', /^(CREATE|DROP) INDEX/.test(sql)],
-      // Index statements have their own rule, so the timeout rule leaves them alone.
-      ['pg/missing-lock-timeout', !/INDEX/.test(sql) && BLOCKING.some((l) => locks.split(',').includes(l))],
+      ['pg/alter-column-type-rewrite', rewrite === 'rewrite' && / TYPE /.test(sql)],
+      ['pg/table-rewrite', rewrite === 'rewrite' && !/ TYPE /.test(sql)],
+      ['pg/require-concurrent-index', /INDEX|UNIQUE|PRIMARY KEY|EXCLUDE/.test(sql)],
+      // These statements have a rule of their own that says not to run them.
+      ['pg/missing-lock-timeout', !/INDEX|CLUSTER t/.test(sql) && BLOCKING.some((l) => locks.split(',').includes(l))],
     ];
+    // Reading the whole table under a lock that stops writes is what the errors are about.
+    const slow = scan === 'scan' && locks.split(',').some((l) => /^(Share|ShareRowExclusive|AccessExclusive)Lock$/.test(l));
+    const error = diagnostics.some((d) => d.severity === 'error' && d.lockImpact.blocksWrites);
+    checks++;
+    // DROP INDEX is reported for the queue it causes. TRUNCATE reads the table after it is empty.
+    if (error !== slow && !/^(DROP INDEX|TRUNCATE)/.test(sql)) problems.push(`${sql}\n    server: ${out[i]}\n    linter: ${error ? 'error' : 'no error'}`);
     for (const [rule, expected] of expectations) {
       checks++;
       if (has(rule) !== expected) problems.push(`${sql}\n    server: ${out[i]}\n    linter: ${rule} ${has(rule) ? 'reported' : 'not reported'}`);
@@ -102,13 +150,12 @@ function check(version, name) {
 await initialize();
 const versions = process.argv.slice(2).length > 0 ? process.argv.slice(2) : VERSIONS;
 let failed = false;
-await Promise.all(
-  versions.map((version) =>
+await inBatches(versions, (version) =>
     withContainer(
       `postgres:${version}`,
-      ['-e', 'POSTGRES_PASSWORD=verify'],
-      [],
-      (name) => docker(['exec', name, 'psql', '-U', 'postgres', '-h127.0.0.1', '-c', 'SELECT 1']).status === 0,
+      POSTGRES.options,
+      POSTGRES.server,
+      POSTGRES.ready,
       (name) => {
         const { checks, problems } = check(version, name);
         failed ||= problems.length > 0;
@@ -116,6 +163,5 @@ await Promise.all(
         for (const p of problems) console.log(`  ${p}`);
       },
     ),
-  ),
 );
 process.exitCode = failed ? 1 : 0;

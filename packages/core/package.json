@@ -6,10 +6,14 @@
   "type": "module",
   "repository": { "type": "git", "url": "git+https://github.com/kawaisumi/sql-migration-lock-lint.git", "directory": "packages/core" },
   "keywords": ["sql", "migration", "linter", "mysql", "postgresql", "online-ddl", "lock", "static-analysis"],
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+    "./node": { "types": "./dist/node.d.ts", "import": "./dist/node.js" },
+    "./worker": { "types": "./dist/worker.d.ts", "import": "./dist/worker.js" }
+  },
   "types": "./dist/index.d.ts",
   "files": ["dist"],
   "engines": { "node": ">=20" },
-  "scripts": { "build": "tsup src/index.ts --format esm --dts --clean --target node20" },
+  "scripts": { "build": "tsup --entry.index src/index.ts --entry.node src/node/index.ts --entry.worker src/node/worker.ts --format esm --dts --clean --target node20" },
   "dependencies": { "libpg-query": "18.3.0", "node-sql-parser": "5.4.0" }
 }

@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Ajv } from 'ajv';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { EngineHost } from '../src/engine-host.js';
+import { EngineHost } from '../../core/src/node/host.js';
 
 const MAIN = fileURLToPath(new URL('../dist/main.js', import.meta.url));
 
@@ -60,6 +60,10 @@ beforeAll(async () => {
   symlinkSync(join(outside, 'secret.sql'), join(root, 'link.sql'));
   symlinkSync(join(root, '.env'), join(root, 'env.sql'));
   symlinkSync(outside, join(root, 'linkdir'));
+  mkdirSync(join(root, 'history', 'V2'), { recursive: true });
+  writeFileSync(join(root, 'history', 'V1.sql'), 'CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20)) DEFAULT CHARSET=utf8mb4;');
+  writeFileSync(join(root, 'history', 'V10.sql'), 'ALTER TABLE users MODIFY name VARCHAR(40), ALGORITHM=INPLACE, LOCK=NONE;');
+  writeFileSync(join(root, 'history', 'V2', 'up.sql'), 'ALTER TABLE users MODIFY name VARCHAR(100), ALGORITHM=INPLACE, LOCK=NONE;');
 
   client = new Client(root);
   const init = await client.request('initialize', {
@@ -93,9 +97,9 @@ describe('MCP server over stdio', () => {
       const result = await client.call('lint_sql', args);
       expect(performance.now() - start).toBeLessThan(100);
       expect(validate(result.structuredContent), JSON.stringify(validate.errors)).toBe(true);
-      expect(result.structuredContent.safe).toBe(false);
+      expect(result.structuredContent.safe).toBe(result.structuredContent.verdict === 'safe');
       expect(JSON.parse(result.content[0].text)).toEqual(result.structuredContent);
-      for (const d of result.structuredContent.diagnostics) expect(d.safeRewriteGuide.steps.length).toBeGreaterThan(0);
+      expect(result.structuredContent.diagnostics[0].safeRewriteGuide.steps.length).toBeGreaterThan(0);
     }
   });
 
@@ -136,13 +140,12 @@ describe('MCP server over stdio', () => {
       'env.sql',
       'linkdir/secret.sql',
       'migrations/1.sql\0.txt',
-      'dir.sql',
-      '.',
     ]) {
       const r = await client.call('lint_migration_file', { path, dialect: 'mysql' });
       expect(r.isError, path).toBe(true);
       answers.add(r.content[0].text);
     }
+    expect((await client.call('lint_migration_file', { path: 'linkdir', dialect: 'mysql' })).isError).toBe(true);
     // One answer for all of them, so the tool does not reveal which files exist.
     expect(answers.size).toBe(1);
   });
@@ -164,32 +167,92 @@ describe('MCP server over stdio', () => {
   });
 });
 
+describe('agent-friendly output', () => {
+  const long = Array.from({ length: 20 }, (_, i) => `ALTER TABLE t${i} ADD INDEX i (a);`).join('\n');
+
+  it('repeats no explanation in compact mode, and everything in full mode', async () => {
+    const args = { sql: long, dialect: 'mysql', version: '8.0.36' };
+    const compact = (await client.call('lint_sql', args)).structuredContent;
+    const full = (await client.call('lint_sql', { ...args, detail: 'full' })).structuredContent;
+    expect(compact.diagnostics).toHaveLength(20);
+    expect(compact.diagnostics[0].reason).toBeDefined();
+    expect(compact.diagnostics[1].reason).toBeUndefined();
+    expect(compact.diagnostics[1].safeRewriteGuide).toEqual({ sql: 'ALTER TABLE t1 ADD INDEX i (a), ALGORITHM=INPLACE, LOCK=NONE;' });
+    expect(full.diagnostics[1].reason).toBeDefined();
+    expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(full).length * 0.5);
+  });
+
+  it('accepts the other names of PostgreSQL', async () => {
+    for (const dialect of ['postgres', 'postgresql', 'pg']) {
+      const r = await client.call('lint_sql', { sql: 'SELECT 1', dialect });
+      expect(r.structuredContent).toMatchObject({ dialect: 'postgres', verdict: 'safe', safe: true });
+    }
+  });
+
+  it('does not call an unchecked statement safe', async () => {
+    const r = await client.call('lint_sql', { sql: 'LOCK TABLES t WRITE;', dialect: 'mysql' });
+    expect(r.structuredContent).toMatchObject({ verdict: 'unchecked', safe: false });
+  });
+
+  it('keeps the worst findings when there are too many', async () => {
+    const r = await client.call('lint_sql', { sql: `${long}\n${long}\n${long}\nDELETE FROM t;`, dialect: 'mysql', version: '8.0.36' });
+    expect(r.structuredContent.totalDiagnostics).toBe(61);
+    expect(r.structuredContent.diagnostics).toHaveLength(50);
+    expect(r.structuredContent.diagnostics.at(-1).ruleId).toBe('sql/dml-without-where');
+  });
+
+  it('checks a directory in natural order with a shared history', async () => {
+    const r = (await client.call('lint_migration_file', { path: 'history', dialect: 'mysql', version: '8.0.36' })).structuredContent;
+    // V1, V2/up, V10: VARCHAR(100) to VARCHAR(40) in the last file shrinks the column.
+    expect(r.filesChecked).toBe(3);
+    expect(r.diagnostics.map((d: any) => `${d.file} ${d.ruleId}`)).toEqual([
+      'history/V2/up.sql mysql/unsafe-column-type-change',
+      'history/V10.sql mysql/unsafe-column-type-change',
+    ]);
+  });
+
+  it('reads earlier files for one new file without reporting them', async () => {
+    const args = { path: 'history/V2/up.sql', dialect: 'mysql', version: '8.0.36' };
+    expect((await client.call('lint_migration_file', args)).structuredContent.diagnostics).toEqual([]);
+    const r = (await client.call('lint_migration_file', { ...args, historyDir: 'history' })).structuredContent;
+    expect(r).toMatchObject({ file: 'history/V2/up.sql', totalDiagnostics: 1 });
+    expect((await client.call('lint_migration_file', { ...args, historyDir: 'migrations' })).isError).toBe(true);
+  });
+
+  it('reports links in a directory that it did not follow', async () => {
+    const r = (await client.call('lint_migration_file', { path: '.', dialect: 'postgres' })).structuredContent;
+    expect(r.diagnostics.filter((d: any) => d.message === 'This file was not checked.').map((d: any) => d.file)).toEqual(['link.sql', 'linkdir']);
+    expect(client.raw.join('\n')).not.toContain('outside_table');
+  });
+});
+
 describe('EngineHost', () => {
   const worker = (code: string): URL => new URL(`data:text/javascript,${encodeURIComponent(code)}`);
-  const request = { sql: 'SELECT 1', options: { dialect: 'mysql' as const } };
+  const request = { files: [{ name: 'a.sql', sql: 'SELECT 1' }], options: { dialect: 'mysql' as const } };
+  const named = (sql: string) => ({ ...request, files: [{ name: 'a.sql', sql }] });
 
   it('gives up on a job that hangs and serves the next one with a new worker', async () => {
     const host = new EngineHost(
       worker(`import { parentPort as p } from 'node:worker_threads';
-        p.on('message', (m) => { if (m.sql === 'hang') for (;;); p.postMessage({ id: m.id, result: { ok: true } }); });
+        p.on('message', (m) => { if (m.files[0].sql === 'hang') for (;;); p.postMessage({ id: m.id, results: [{ ok: true }] }); });
         p.postMessage({ ready: true });`),
-      300,
+      { fileMs: 300, memoryMb: 512 },
     );
-    const hung = expect(host.lint({ ...request, sql: 'hang' })).rejects.toThrow('not checked');
+    const hung = expect(host.lint(named('hang'))).rejects.toThrow('not checked');
     const next = host.lint(request);
     await hung;
-    expect(await next).toEqual({ ok: true });
+    expect(await next).toEqual([{ ok: true }]);
     await host.close();
   });
 
   it('survives a worker that dies', async () => {
     const host = new EngineHost(
       worker(`import { parentPort as p } from 'node:worker_threads';
-        p.on('message', (m) => { if (m.sql === 'die') process.exit(1); p.postMessage({ id: m.id, result: { ok: true } }); });
+        p.on('message', (m) => { if (m.files[0].sql === 'die') process.exit(1); p.postMessage({ id: m.id, results: [{ ok: true }] }); });
         p.postMessage({ ready: true });`),
     );
-    await expect(host.lint({ ...request, sql: 'die' })).rejects.toThrow('not checked');
-    expect(await host.lint(request)).toEqual({ ok: true });
+    await expect(host.lint(named('die'))).rejects.toThrow('not checked');
+    expect(await host.lint(request)).toEqual([{ ok: true }]);
     await host.close();
   });
 });

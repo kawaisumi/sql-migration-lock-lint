@@ -1,49 +1,96 @@
-import { constants, realpathSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { constants, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { LintFailure } from './engine-host.js';
+import { LintFailure, readSqlText, walkSqlFiles } from 'sql-migration-lock-lint-core/node';
 
 export const MAX_FILE_BYTES = 2_000_000;
+const MAX_TOTAL_BYTES = 10_000_000;
+const MAX_FILES = 2_000;
+
+export interface ProjectFile {
+  name: string;
+  sql: string;
+}
+
+export interface ProjectSql {
+  /** False when path was a single file. */
+  isDirectory: boolean;
+  files: ProjectFile[];
+  /** Links that were not followed. */
+  links: string[];
+}
 
 /**
- * Reads one .sql file inside the project root. The path comes from a model and
+ * Reads .sql files inside the project root. The path comes from a model and
  * may be steered by text the model has read, so nothing outside the root is
  * reachable, neither with ".." nor through a symbolic link. Errors do not say
  * whether a file outside the root exists.
  */
-export async function readMigration(root: string, path: string): Promise<{ sql: string; shown: string }> {
-  const base = realpathSync(root);
-  const requested = resolve(base, path);
-  const denied = (): LintFailure => new LintFailure('Only .sql files inside the project directory can be read.');
-  const inside = (p: string): boolean => {
-    const rel = relative(base, p);
-    return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
-  };
-  if (path.includes('\0') || !inside(requested) || extname(requested).toLowerCase() !== '.sql') throw denied();
+export class Project {
+  private readonly base: string;
 
-  let real: string;
-  try {
-    real = realpathSync(requested);
-  } catch {
-    throw new LintFailure('The file does not exist or cannot be read.');
+  constructor(root: string) {
+    this.base = realpathSync(root);
   }
-  if (!inside(real) || extname(real).toLowerCase() !== '.sql') throw denied();
 
-  // O_NOFOLLOW: the checked path must not be swapped for a link in between.
-  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
-  const file = await open(real, flags).catch(() => {
-    throw new LintFailure('The file does not exist or cannot be read.');
-  });
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile()) throw denied();
-    if (stat.size > MAX_FILE_BYTES) throw new LintFailure(`The file is larger than ${MAX_FILE_BYTES} bytes. Use the CLI for it.`);
-    const data = await file.readFile();
-    if ((data[0] === 0xff && data[1] === 0xfe) || (data[0] === 0xfe && data[1] === 0xff)) {
-      throw new LintFailure('The file is UTF-16. Convert it to UTF-8.');
+  /** One .sql file, or all of them in a directory. */
+  read(path: string): ProjectSql {
+    const real = this.locate(path);
+    if (!statSync(real).isDirectory()) return { isDirectory: false, files: [this.readFile(real)], links: [] };
+    const tree = walkSqlFiles(real, MAX_FILES);
+    if (tree.files.length === 0) throw new LintFailure('The directory holds no .sql files.');
+    return { isDirectory: true, files: this.readAll(tree.files), links: tree.links.map((l) => this.show(l)) };
+  }
+
+  /** The files in a migration directory that come before path. */
+  readEarlier(directory: string, path: string): ProjectFile[] {
+    const target = this.locate(path);
+    const real = this.locate(directory);
+    if (!statSync(real).isDirectory()) throw new LintFailure('historyDir is not a directory.');
+    const { files } = walkSqlFiles(real, MAX_FILES);
+    const at = files.indexOf(target);
+    if (at === -1) throw new LintFailure('historyDir does not contain the file in path.');
+    return this.readAll(files.slice(0, at));
+  }
+
+  private readAll(paths: string[]): ProjectFile[] {
+    let total = 0;
+    return paths.map((path) => {
+      const file = this.readFile(path);
+      total += file.sql.length;
+      if (total > MAX_TOTAL_BYTES) throw new LintFailure(`The directory holds more than ${MAX_TOTAL_BYTES / 1_000_000} MB of SQL. Use the CLI for it.`);
+      return file;
+    });
+  }
+
+  private readFile(real: string): ProjectFile {
+    // O_NOFOLLOW: the checked path must not be swapped for a link in between.
+    return { name: this.show(real), sql: readSqlText(real, MAX_FILE_BYTES, constants.O_NOFOLLOW ?? 0) };
+  }
+
+  private show(path: string): string {
+    return relative(this.base, path).split(sep).join('/').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '?') || '.';
+  }
+
+  private inside(path: string): boolean {
+    const rel = relative(this.base, path);
+    return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  }
+
+  /** Real path of a .sql file or a directory in the project. */
+  private locate(path: string): string {
+    const denied = (): LintFailure => new LintFailure('Only .sql files and directories inside the project can be read.');
+    const requested = resolve(this.base, path);
+    if (path.includes('\0') || !this.inside(requested)) throw denied();
+    const isSql = (p: string): boolean => extname(p).toLowerCase() === '.sql';
+    let real: string;
+    let isDirectory: boolean;
+    try {
+      real = realpathSync(requested);
+      isDirectory = statSync(real).isDirectory();
+    } catch {
+      throw isSql(requested) ? new LintFailure('The file does not exist or cannot be read.') : denied();
     }
-    return { sql: data.toString('utf8').replace(/^\ufeff/, ''), shown: relative(base, real).split(sep).join('/') };
-  } finally {
-    await file.close();
+    if (!this.inside(real) || (!isDirectory && !(isSql(real) && isSql(requested)))) throw denied();
+    return real;
   }
 }

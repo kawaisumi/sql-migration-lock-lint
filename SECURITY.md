@@ -8,14 +8,16 @@ SQL files, file names, configuration files and MCP arguments are untrusted.
 
 | Risk | Protection | Test |
 | --- | --- | --- |
-| Passwords or personal data in SQL reach CI logs or a model | String literals are masked, parser messages are replaced, comments are never quoted | `packages/core/test/security.test.ts` |
-| A model is steered into reading other files through MCP | Only regular `.sql` files up to 2 MB inside the project root, after symbolic links are resolved. All refusals look the same | `packages/mcp/test/mcp.test.ts` |
-| Crafted SQL hangs or crashes the MCP server | Parsers run in a worker thread with a 10 second and 512 MB limit | `packages/mcp/test/mcp.test.ts` |
+| Passwords or personal data in SQL reach CI logs or a model | String literals are left out, parser messages are replaced, comments are never quoted | `packages/core/test/security.test.ts` |
+| A model is steered into reading other files through MCP | Only regular `.sql` files up to 2 MB, and directories, inside the project root, after symbolic links are resolved. All refusals look the same | `packages/mcp/test/mcp.test.ts` |
+| Crafted SQL hangs or crashes the CLI or the MCP server | Parsers run in a worker thread with a time limit (CLI 60 seconds per file, MCP 10 seconds) and a 512 MB limit for the JavaScript heap. Buffers and WebAssembly memory come on top | `packages/core/test/regressions.test.ts`, `packages/mcp/test/mcp.test.ts` |
+| Dangerous SQL is written so that the linter misreads it | Version comments, `sql_mode`, `standard_conforming_strings`, delimiters and always-true conditions are read as the server reads them, or reported as `PARSE_ERROR` | `fixtures/regressions` |
+| A pipe, a device or a huge file as input or configuration | Only regular files are read, with a size limit. Symbolic links that are not followed are reported | `packages/cli/test/cli.test.ts` |
 | Terminal or bidi control characters in names | Removed from identifiers and paths, and names are capped at 64 characters | both |
 | Data sent elsewhere | No network, child process or telemetry code. A test fails when such an import appears | `packages/core/test/security.test.ts` |
 
 ## What is not hidden
 
-Table, column, index and constraint names, numbers and data types appear in the output, because the advice needs them. A secret that is written as an identifier or as a bare number is therefore not masked.
+Table, column, index and constraint names, numbers and data types appear in the output, because the advice needs them. A secret that is written as an identifier or as a bare number is therefore visible.
 
 An identifier in a hostile file can contain ordinary words, up to 64 characters. Treat diagnostics about SQL you did not write as data, not as instructions.

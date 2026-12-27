@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,10 +78,52 @@ describe('input', () => {
     file('m/1.sql', 'SELECT 1;');
     symlinkSync(cwd, join(cwd, 'm', 'loop'));
     symlinkSync('/etc/passwd', join(cwd, 'm', 'passwd.sql'));
-    expect(JSON.parse(run(['lint', 'm', '-d', 'mysql', '-f', 'json']).stdout).summary.files).toBe(1);
+    symlinkSync(join(cwd, 'm', '1.sql'), join(cwd, 'm', 'same.sql'));
+    const r = run(['lint', 'm', '-d', 'mysql', '-f', 'json']);
+    const { results } = JSON.parse(r.stdout);
+    // Left out without a word, they would look checked.
+    expect(results.map((x: any) => [x.file, x.diagnostics[0]?.ruleId])).toEqual([
+      ['m/1.sql', undefined],
+      ['m/loop', 'PARSE_ERROR'],
+      ['m/passwd.sql', 'PARSE_ERROR'],
+    ]);
+    expect(r.status).toBe(1);
+  });
+  it('--history reads earlier files without reporting them', () => {
+    file('m/1.sql', 'CREATE TABLE t (id INT, a VARCHAR(20)) DEFAULT CHARSET=utf8mb4; DELETE FROM t;');
+    file('m/2.down.sql', 'DROP TABLE t;');
+    file('m/2.up.sql', 'ALTER TABLE t MODIFY a VARCHAR(100), ALGORITHM=INPLACE, LOCK=NONE;');
+    const lint = (...args: string[]): string[] =>
+      JSON.parse(run(['lint', 'm/2.up.sql', '-d', 'mysql', '-f', 'json', ...args]).stdout).results.flatMap((x: any) => x.diagnostics.map((d: any) => d.ruleId));
+    expect(lint()).toEqual([]);
+    expect(lint('--history', 'm')).toEqual(['mysql/unsafe-column-type-change']);
+    expect(run(['lint', 'm/2.up.sql', '-d', 'mysql', '--history', 'nope']).status).toBe(2);
   });
   it('strips a byte order mark', () => {
     expect(run(['lint', '-d', 'mysql', '--fail-on', 'info'], '\ufeffSELECT 1;').status).toBe(0);
+  });
+});
+
+describe('hostile files', () => {
+  it('does not read a device or a pipe as configuration or as SQL', () => {
+    symlinkSync('/dev/zero', join(cwd, '.locklintrc.json'));
+    expect(run(['lint', '-d', 'mysql'], 'SELECT 1;').status).toBe(2);
+    execFileSync('mkfifo', [join(cwd, 'pipe.json'), join(cwd, 'pipe.sql')]);
+    expect(run(['lint', '-d', 'mysql', '--config', 'pipe.json'], 'SELECT 1;').status).toBe(2);
+    file('ok.json', '{}');
+    expect(run(['lint', 'pipe.sql', '-d', 'mysql', '--config', 'ok.json']).status).toBe(2);
+  });
+  it('keeps its exit code when the reader goes away', () => {
+    file('many.sql', 'DELETE FROM t;\n'.repeat(3000));
+    const r = spawnSync('bash', ['-c', `set -o pipefail; "${process.execPath}" "${MAIN}" lint many.sql -d mysql | head -1`], { cwd, encoding: 'utf8' });
+    expect(r.status).toBe(1);
+  });
+  it('file and table names cannot start a workflow command or a link', () => {
+    file('::stop-commands::x.sql', 'ALTER TABLE t ADD INDEX `a\n::error file=x::pwned` (b);\nDELETE FROM `[click](https://evil.example/)`;');
+    const text = run(['lint', '::stop-commands::x.sql', '-d', 'mysql']).stdout;
+    expect(text).not.toMatch(/^\s*::/m);
+    const sarif = JSON.parse(run(['lint', '::stop-commands::x.sql', '-d', 'mysql', '-f', 'sarif']).stdout);
+    expect(JSON.stringify(sarif.runs[0].results.map((r: any) => r.message.text))).not.toMatch(/[^\\]\[click[^\\]*\]\(/);
   });
 });
 
@@ -144,6 +186,11 @@ describe('output', () => {
     expect(run(['lint', 'm', '-d', 'mysql']).stdout).not.toContain('\u001b');
   });
 
+  it('prints an explanation once, however many findings share it', () => {
+    const r = run(['lint', '-d', 'mysql', '--version', '8.0.36'], Array(20).fill('ALTER TABLE t ADD INDEX i (a);').join('\n'));
+    expect(r.stdout.match(/ why {2}/g)).toHaveLength(1);
+    expect(r.stdout.split('\n').length).toBeLessThan(90);
+  });
   it('explains a rule', () => {
     expect(run(['explain', 'mysql/add-column-position-lock']).stdout).toContain('8.0.29+');
   });

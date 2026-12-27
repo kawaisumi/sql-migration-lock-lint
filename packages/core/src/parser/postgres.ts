@@ -1,8 +1,10 @@
 import { loadModule, parsePlPgSQLSync, parseSync } from 'libpg-query';
-import type { ColumnType, PgLock, Statement } from '../types.js';
+import { namePart } from '../sql-text.js';
+import type { ColumnType, IndexDef, PgLock, SourceRange, Statement } from '../types.js';
 import { SqlParseError } from './error.js';
 import { splitTopLevel } from './cursor.js';
-import { blankNonTokens, lex, maskedText, type RawStatement } from './lexer.js';
+import { blankNonTokens, lex, type RawStatement, type Token } from './lexer.js';
+import { FIXED_FUNCTIONS, VOLATILE_FUNCTIONS } from './postgres-functions.js';
 import { isNode, walk, type AstNode } from './walk.js';
 
 export async function initPostgres(): Promise<void> {
@@ -16,7 +18,7 @@ export function parsePostgres(raw: RawStatement, sql: string): Statement {
   const text = blankNonTokens(raw, sql);
   const stmt = adapt(text, raw.start, 0);
   stmt.end = raw.end;
-  stmt.maskedText = maskedText(raw);
+  stmt.tokens = raw.tokens;
   return stmt;
 }
 
@@ -29,11 +31,13 @@ function adapt(text: string, base: number, depth: number): Statement {
     facts: [],
     session: [],
     locks: [],
-    maskedText: '',
+    tokens: [],
     unanalyzed: [],
+    unchecked: [],
+    noTransaction: [],
   };
   const { ast, toIndex } = parseText(text, base);
-  const ctx: Ctx = { stmt, text, base, toIndex };
+  const ctx: Ctx = { stmt, text, base, toIndex, insideBlock: depth > 0 };
 
   const root = isNode(ast) ? ast : {};
   collectDdl(root, ctx);
@@ -48,6 +52,8 @@ interface Ctx {
   base: number;
   /** libpg-query reports UTF-8 byte offsets. JavaScript strings are UTF-16. */
   toIndex: (byte: number) => number;
+  /** The statement is part of a DO block. */
+  insideBlock: boolean;
 }
 
 function at(ctx: Ctx, location: unknown): number {
@@ -102,9 +108,8 @@ function withPlaceholders(text: string): string | undefined {
 
 function relName(rel: unknown): string {
   if (!isNode(rel)) return '';
-  const name = String(rel.relname ?? '');
-  const schema = rel.schemaname;
-  return typeof schema === 'string' && schema !== 'public' ? `${schema}.${name}` : name;
+  const name = namePart(String(rel.relname ?? ''));
+  return typeof rel.schemaname === 'string' ? `${namePart(rel.schemaname)}.${name}` : name;
 }
 
 function str(node: unknown): string | undefined {
@@ -118,8 +123,7 @@ function strings(list: unknown): string[] {
 }
 
 function qualified(list: unknown): string {
-  const parts = strings(list);
-  return (parts[0] === 'public' && parts.length > 1 ? parts.slice(1) : parts).join('.');
+  return strings(list).map(namePart).join('.');
 }
 
 function typeOf(node: unknown): ColumnType | undefined {
@@ -157,85 +161,184 @@ const WEAKER_LOCKS: Record<string, PgLock> = {
   AT_DisableTrigUser: 'SHARE ROW EXCLUSIVE',
 };
 
+/** Statements that need no rule: they only concern rows, or take no lock on an existing table for longer than a moment. */
+const HARMLESS = new Set(
+  (
+    'SelectStmt InsertStmt UpdateStmt DeleteStmt CopyStmt ExplainStmt TransactionStmt VariableSetStmt VariableShowStmt GrantStmt ' +
+    'GrantRoleStmt CommentStmt SecLabelStmt CreateSeqStmt AlterSeqStmt CreateSchemaStmt CreateEnumStmt CompositeTypeStmt AlterEnumStmt ' +
+    'CreateDomainStmt CreateFunctionStmt AlterFunctionStmt CreateExtensionStmt CreateRoleStmt AlterRoleStmt AlterRoleSetStmt ' +
+    'DropRoleStmt CreateStatsStmt AlterStatsStmt ViewStmt NotifyStmt ListenStmt UnlistenStmt DiscardStmt DeallocateStmt PrepareStmt ' +
+    'AlterDefaultPrivilegesStmt CreatePublicationStmt AlterPublicationStmt CreateSubscriptionStmt AlterSubscriptionStmt ' +
+    'DropSubscriptionStmt CreateFdwStmt AlterFdwStmt CreateForeignServerStmt AlterForeignServerStmt CreateUserMappingStmt ' +
+    'AlterUserMappingStmt DropUserMappingStmt CreateForeignTableStmt ImportForeignSchemaStmt DefineStmt CreateCastStmt ' +
+    'CreateConversionStmt CreateOpClassStmt CreateOpFamilyStmt AlterOpFamilyStmt AlterTSDictionaryStmt AlterTSConfigurationStmt ' +
+    'CreateTransformStmt CreateLanguageStmt CreateEventTrigStmt AlterEventTrigStmt CreatedbStmt AlterDatabaseStmt AlterDatabaseSetStmt ' +
+    'AlterSystemStmt CheckPointStmt LoadStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt ' +
+    'CreateTableSpaceStmt AlterTableSpaceOptionsStmt DropTableSpaceStmt AlterTypeStmt AlterCollationStmt DoStmt'
+  ).split(' '),
+);
+
+const NODE_NAMES: Record<string, string> = {
+  AlterDomainStmt: 'ALTER DOMAIN',
+  AlterTableMoveAllStmt: 'ALTER ... ALL IN TABLESPACE',
+  CallStmt: 'CALL',
+  DropOwnedStmt: 'DROP OWNED',
+  DropdbStmt: 'DROP DATABASE',
+  ExecuteStmt: 'EXECUTE',
+  MergeStmt: 'MERGE',
+  ReassignOwnedStmt: 'REASSIGN OWNED',
+};
+
 function collectDdl(root: AstNode, ctx: Ctx): void {
-  const { ops, locks, session } = ctx.stmt;
+  const { ops, locks, session, unchecked, noTransaction } = ctx.stmt;
   const offset = ctx.base;
+  const uncheckedAs = (what: string): void => {
+    unchecked.push({ offset, what });
+  };
+  const needsNoTransaction = (what: string): void => {
+    noTransaction.push({ offset, what, insideBlock: ctx.insideBlock });
+  };
 
   const alter = root.AlterTableStmt;
   if (isNode(alter)) {
     const table = relName(alter.relation);
+    const cmds = (Array.isArray(alter.cmds) ? alter.cmds : []).flatMap((c) =>
+      isNode(c) && isNode(c.AlterTableCmd) ? [c.AlterTableCmd] : [],
+    );
     // ALTER INDEX / SEQUENCE / VIEW share this node, and only tables have rules.
-    if (alter.objtype !== 'OBJECT_TABLE') return;
-    const cmds = Array.isArray(alter.cmds) ? alter.cmds : [];
-    const offsets = clauseOffsets(ctx, cmds.length);
-    cmds.forEach((wrapped, i) => {
-      const cmd = isNode(wrapped) && isNode(wrapped.AlterTableCmd) ? wrapped.AlterTableCmd : undefined;
-      if (cmd) collectAlterCommand(cmd, table, ctx, offsets[i] ?? ctx.base);
-    });
+    if (alter.objtype !== 'OBJECT_TABLE') {
+      if (cmds.some((c) => /^AT_(SetTableSpace|SetAccessMethod)$/.test(String(c.subtype)))) uncheckedAs('SET TABLESPACE / ACCESS METHOD');
+      return;
+    }
+    const clauses = clauseTokens(ctx, cmds.length);
+    cmds.forEach((cmd, i) => collectAlterCommand(cmd, table, ctx, clauses[i] ?? []));
     return;
   }
 
   const create = root.CreateStmt;
   if (isNode(create)) {
+    const table = relName(create.relation);
     const columns = new Map<string, ColumnType>();
+    const indexes: IndexDef[] = [];
+    const referenced = new Set<string>();
+    const constraint = (c: AstNode, column?: string): void => {
+      const cols = column !== undefined ? [column] : strings(c.keys);
+      if (c.contype === 'CONSTR_FOREIGN') referenced.add(relName(c.pktable));
+      if (c.contype === 'CONSTR_PRIMARY' || c.contype === 'CONSTR_UNIQUE') {
+        const primary = c.contype === 'CONSTR_PRIMARY';
+        const name = `${table.split('.').at(-1)}${primary ? '_pkey' : `_${cols.join('_')}_key`}`;
+        indexes.push({
+          kind: primary ? 'primary' : 'unique',
+          columns: cols.map((x) => x.toLowerCase()),
+          name: typeof c.conname === 'string' ? c.conname : name,
+        });
+      }
+    };
     for (const e of Array.isArray(create.tableElts) ? create.tableElts : []) {
-      const def = isNode(e) && isNode(e.ColumnDef) ? e.ColumnDef : undefined;
-      const type = typeOf(def?.typeName);
-      if (def && type) columns.set(String(def.colname).toLowerCase(), type);
+      if (!isNode(e)) continue;
+      if (isNode(e.Constraint)) constraint(e.Constraint);
+      const def = isNode(e.ColumnDef) ? e.ColumnDef : undefined;
+      if (!def) continue;
+      const type = typeOf(def.typeName);
+      const column = String(def.colname);
+      const parts = constraintsOf(def);
+      for (const c of parts) constraint(c, column);
+      if (!type) continue;
+      if (parts.some((c) => c.contype === 'CONSTR_NOTNULL' || c.contype === 'CONSTR_PRIMARY')) type.notNull = true;
+      if (parts.some((c) => c.contype === 'CONSTR_DEFAULT')) type.hasDefault = true;
+      if (/^(big|small)?serial$/.test(type.base) || parts.some((c) => c.contype === 'CONSTR_IDENTITY')) type.autoIncrement = true;
+      columns.set(column.toLowerCase(), type);
     }
     ops.push({
       op: 'create_table',
-      table: relName(create.relation),
-      ifNotExists: Boolean(create.if_not_exists),
+      table,
+      ifNotExists: Boolean(create.if_not_exists) || ctx.insideBlock,
       columns,
+      indexes,
       offset,
+      ...(isNode(create.relation) && create.relation.relpersistence === 't' ? { temporary: true } : {}),
     });
+    for (const target of referenced) {
+      if (target !== table) locks.push({ table: target, lock: 'SHARE ROW EXCLUSIVE', what: 'CREATE TABLE ... REFERENCES' });
+    }
+    // A new partition locks its parent.
+    if (create.partbound && Array.isArray(create.inhRelations)) {
+      const parent = create.inhRelations[0];
+      if (isNode(parent)) locks.push({ table: relName(parent.RangeVar), lock: 'ACCESS EXCLUSIVE', what: 'CREATE TABLE ... PARTITION OF' });
+    }
     return;
   }
 
   const createAs = root.CreateTableAsStmt;
   if (isNode(createAs) && isNode(createAs.into)) {
-    const table = relName(createAs.into.rel);
-    ops.push({ op: 'create_table', table, ifNotExists: Boolean(createAs.if_not_exists), columns: new Map(), offset });
+    const rel = createAs.into.rel;
+    ops.push({
+      op: 'create_table',
+      table: relName(rel),
+      ifNotExists: Boolean(createAs.if_not_exists) || ctx.insideBlock,
+      offset,
+      ...(isNode(rel) && rel.relpersistence === 't' ? { temporary: true } : {}),
+    });
+    return;
+  }
+
+  const domain = root.CreateDomainStmt;
+  if (isNode(domain)) {
+    const constrained = Array.isArray(domain.constraints) && domain.constraints.some((c) => isNode(c) && isNode(c.Constraint) && /CHECK|NOTNULL/.test(String(c.Constraint.contype)));
+    ops.push({ op: 'create_domain', name: qualified(domain.domainname), constrained, offset });
     return;
   }
 
   const index = root.IndexStmt;
   if (isNode(index)) {
     const expressions: string[] = [];
+    const columns: string[] = [];
     for (const p of Array.isArray(index.indexParams) ? index.indexParams : []) {
-      const w = isNode(p) && isNode(p.IndexElem) ? wrapper(p.IndexElem.expr) : undefined;
+      const elem = isNode(p) && isNode(p.IndexElem) ? p.IndexElem : undefined;
+      if (typeof elem?.name === 'string') columns.push(elem.name.toLowerCase());
+      const w = wrapper(elem?.expr);
       if (w) expressions.push(`${w.fn}(${w.column})`);
     }
+    const name = typeof index.idxname === 'string' ? index.idxname : undefined;
     ops.push({
       op: 'create_index',
       table: relName(index.relation),
       concurrently: Boolean(index.concurrent),
       expressions,
+      index: { kind: index.unique ? 'unique' : 'index', columns, ...(name !== undefined ? { name } : {}) },
       offset,
-      ...(typeof index.idxname === 'string' ? { name: index.idxname } : {}),
+      ...(name !== undefined ? { name } : {}),
     });
+    if (index.concurrent) needsNoTransaction('CREATE INDEX CONCURRENTLY');
     return;
   }
 
   const drop = root.DropStmt;
   if (isNode(drop)) {
-    const names = (Array.isArray(drop.objects) ? drop.objects : []).map((o) =>
-      isNode(o) && isNode(o.List) ? qualified(o.List.items) : (str(o) ?? ''),
-    );
-    if (drop.removeType === 'OBJECT_INDEX') {
+    const type = String(drop.removeType);
+    const lists = (Array.isArray(drop.objects) ? drop.objects : []).map((o) => (isNode(o) && isNode(o.List) ? o.List.items : [o]));
+    const names = lists.map(qualified);
+    if (type === 'OBJECT_INDEX') {
       ops.push({ op: 'drop_index', names, concurrently: Boolean(drop.concurrent), offset });
-    } else if (drop.removeType === 'OBJECT_TABLE') {
+      if (drop.concurrent) needsNoTransaction('DROP INDEX CONCURRENTLY');
+    } else if (type === 'OBJECT_TABLE') {
       ops.push({ op: 'drop_table', tables: names, offset });
       for (const table of names) locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'DROP TABLE' });
+    } else if (type === 'OBJECT_TRIGGER' || type === 'OBJECT_POLICY' || type === 'OBJECT_RULE') {
+      const what = `DROP ${type.slice(7)}`;
+      for (const l of lists) locks.push({ table: qualified((l as unknown[]).slice(0, -1)), lock: 'ACCESS EXCLUSIVE', what });
+    } else if (drop.behavior === 'DROP_CASCADE') {
+      // CASCADE can remove columns, triggers and whole tables.
+      uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')} ... CASCADE`);
     }
     return;
   }
 
   const rename = root.RenameStmt;
-  if (isNode(rename) && isNode(rename.relation)) {
+  if (isNode(rename)) {
+    if (!isNode(rename.relation)) return;
     const table = relName(rename.relation);
-    const to = String(rename.newname ?? '');
+    const to = namePart(String(rename.newname ?? ''));
     if (rename.renameType === 'OBJECT_TABLE') {
       const schema = table.includes('.') ? `${table.slice(0, table.indexOf('.'))}.` : '';
       ops.push({ op: 'rename_table', from: table, to: schema + to, offset });
@@ -243,6 +346,18 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     } else if (rename.renameType === 'OBJECT_COLUMN' && rename.relationType === 'OBJECT_TABLE') {
       ops.push({ op: 'rename_column', table, column: String(rename.subname ?? ''), to, offset });
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'RENAME COLUMN' });
+    } else if (/^OBJECT_(TABCONSTRAINT|TRIGGER|POLICY|RULE)$/.test(String(rename.renameType))) {
+      locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'RENAME' });
+    }
+    return;
+  }
+
+  const move = root.AlterObjectSchemaStmt;
+  if (isNode(move)) {
+    if (move.objectType === 'OBJECT_TABLE' && isNode(move.relation)) {
+      const from = relName(move.relation);
+      ops.push({ op: 'rename_table', from, to: `${namePart(String(move.newschema ?? ''))}.${from.split('.').at(-1)}`, offset });
+      locks.push({ table: from, lock: 'ACCESS EXCLUSIVE', what: 'SET SCHEMA' });
     }
     return;
   }
@@ -256,22 +371,77 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     return;
   }
 
+  const explicit = root.LockStmt;
+  if (isNode(explicit)) {
+    const mode = Number(explicit.mode);
+    for (const r of Array.isArray(explicit.relations) ? explicit.relations : []) {
+      if (isNode(r) && mode === 8) locks.push({ table: relName(r.RangeVar), lock: 'ACCESS EXCLUSIVE', what: 'LOCK TABLE' });
+    }
+    // SHARE and above block writes until the transaction ends.
+    if (mode >= 5) uncheckedAs('LOCK TABLE');
+    return;
+  }
+
+  for (const [node, what, lock] of [
+    ['CreateTrigStmt', 'CREATE TRIGGER', 'SHARE ROW EXCLUSIVE'],
+    ['CreatePolicyStmt', 'CREATE POLICY', 'ACCESS EXCLUSIVE'],
+    ['AlterPolicyStmt', 'ALTER POLICY', 'ACCESS EXCLUSIVE'],
+    ['RuleStmt', 'CREATE RULE', 'ACCESS EXCLUSIVE'],
+  ] as const) {
+    const n = root[node];
+    if (!isNode(n)) continue;
+    locks.push({ table: relName(n.relation ?? n.table), lock, what });
+    return;
+  }
+
+  const refresh = root.RefreshMatViewStmt;
+  if (isNode(refresh)) {
+    if (!refresh.concurrent) {
+      ops.push({ op: 'rewrite', table: relName(refresh.relation), kind: 'refresh', what: 'REFRESH MATERIALIZED VIEW', offset });
+    }
+    return;
+  }
+
+  const vacuum = root.VacuumStmt;
+  if (isNode(vacuum)) {
+    if (vacuum.is_vacuumcmd) needsNoTransaction('VACUUM');
+    if (!hasOption(vacuum.options, 'full')) return;
+    const rels = Array.isArray(vacuum.rels) ? vacuum.rels : [];
+    const names = rels.map((r) => (isNode(r) && isNode(r.VacuumRelation) ? relName(r.VacuumRelation.relation) : ''));
+    for (const table of names.length > 0 ? names : ['']) ops.push({ op: 'rewrite', table, kind: 'vacuum-full', what: 'VACUUM FULL', offset });
+    return;
+  }
+
+  const cluster = root.ClusterStmt;
+  if (isNode(cluster)) {
+    ops.push({ op: 'rewrite', table: relName(cluster.relation), kind: 'cluster', what: 'CLUSTER', offset });
+    return;
+  }
+
+  const reindex = root.ReindexStmt;
+  if (isNode(reindex)) {
+    const kind = String(reindex.kind).replace('REINDEX_OBJECT_', '');
+    if (hasOption(reindex.params, 'concurrently')) needsNoTransaction('REINDEX CONCURRENTLY');
+    else ops.push({ op: 'reindex', what: kind, name: isNode(reindex.relation) ? relName(reindex.relation) : namePart(String(reindex.name ?? '')), offset });
+    return;
+  }
+
   const tx = root.TransactionStmt;
   if (isNode(tx)) {
     if (tx.kind === 'TRANS_STMT_BEGIN' || tx.kind === 'TRANS_STMT_START') session.push({ effect: 'begin' });
-    else if (/^TRANS_STMT_(COMMIT|ROLLBACK|PREPARE)$/.test(String(tx.kind))) session.push({ effect: 'end' });
+    else if (tx.kind === 'TRANS_STMT_COMMIT' || tx.kind === 'TRANS_STMT_PREPARE') session.push({ effect: 'end' });
+    else if (tx.kind === 'TRANS_STMT_ROLLBACK') session.push({ effect: 'end', rollback: true });
+    else if (tx.kind === 'TRANS_STMT_ROLLBACK_TO') session.push({ effect: 'rollback_to' });
     return;
   }
 
   const set = root.VariableSetStmt;
   if (isNode(set)) {
     const local = Boolean(set.is_local);
-    if (set.kind === 'VAR_RESET_ALL') session.push({ effect: 'lock_timeout', enabled: false, local: false });
-    else if (set.name === 'lock_timeout') {
-      const arg = Array.isArray(set.args) ? set.args[0] : undefined;
-      const enabled = set.kind === 'VAR_SET_VALUE' && isPositiveTimeout(constant(arg));
-      session.push({ effect: 'lock_timeout', enabled, local });
-    }
+    const args = Array.isArray(set.args) ? set.args : [];
+    if (set.kind === 'VAR_RESET_ALL') {
+      session.push({ effect: 'lock_timeout', enabled: false, local: false }, { effect: 'schema', name: undefined, local: false });
+    } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? constant(args[0]) : undefined, local, ctx);
     return;
   }
 
@@ -281,16 +451,62 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     for (const t of select.targetList) {
       const call = isNode(t) && isNode(t.ResTarget) && isNode(t.ResTarget.val) ? t.ResTarget.val.FuncCall : undefined;
       if (!isNode(call) || strings(call.funcname).at(-1) !== 'set_config' || !Array.isArray(call.args)) continue;
-      if (constant(call.args[0]) !== 'lock_timeout') continue;
       const isLocal = isNode(call.args[2]) && isNode(call.args[2].A_Const) ? call.args[2].A_Const.boolval : undefined;
-      const local = isNode(isLocal) && isLocal.boolval === true;
-      session.push({ effect: 'lock_timeout', enabled: isPositiveTimeout(constant(call.args[1])), local });
+      collectSetting(constant(call.args[0]) ?? '', constant(call.args[1]), isNode(isLocal) && isLocal.boolval === true, ctx);
     }
+    return;
+  }
+
+  const newSchema = root.CreateSchemaStmt;
+  if (isNode(newSchema) && Array.isArray(newSchema.schemaElts) && newSchema.schemaElts.length > 0) {
+    uncheckedAs('The statements inside CREATE SCHEMA');
+    return;
+  }
+  const alterDomain = root.AlterDomainStmt;
+  if (isNode(alterDomain)) {
+    const kind = isNode(alterDomain.def) && isNode(alterDomain.def.Constraint) ? alterDomain.def.Constraint : undefined;
+    // Dropping something, a new default and NOT VALID do not read the tables that use the domain.
+    if (!/^[TNX]$/.test(String(alterDomain.subtype)) && !kind?.skip_validation) uncheckedAs('ALTER DOMAIN');
+    return;
+  }
+  const node = Object.keys(root)[0] ?? '';
+  if (!HARMLESS.has(node)) uncheckedAs(Object.hasOwn(NODE_NAMES, node) ? NODE_NAMES[node]! : 'This statement');
+}
+
+/** value: undefined for RESET, DEFAULT and anything that is not a constant. */
+function collectSetting(name: string, value: string | undefined, local: boolean, ctx: Ctx): void {
+  const { session, unanalyzed } = ctx.stmt;
+  const setting = name.toLowerCase();
+  if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', enabled: isPositiveTimeout(value), local });
+  else if (setting === 'search_path') {
+    // New tables go to the first schema of the list.
+    const first = (value ?? 'public').split(',')[0]!.trim().replace(/^"(.*)"$/, '$1');
+    session.push({ effect: 'schema', name: first === 'public' || first === '$user' ? undefined : namePart(first), local });
+  } else if (setting === 'standard_conforming_strings' && !/^(on|true|yes|1)$/i.test(value ?? 'on')) {
+    unanalyzed.push({
+      offset: ctx.base,
+      reason: 'This setting changes how backslashes in string literals are read, so the statements after it may be split in the wrong place. Check the rest of the file by hand.',
+    });
   }
 }
 
-/** Many subcommands have no location in the AST, so take it from the tokens. */
-function clauseOffsets(ctx: Ctx, count: number): number[] {
+function hasOption(options: unknown, name: string): boolean {
+  return (Array.isArray(options) ? options : []).some((o) => {
+    const def = isNode(o) && isNode(o.DefElem) ? o.DefElem : undefined;
+    if (def?.defname !== name) return false;
+    const arg = def.arg;
+    const text = str(arg) ?? (isNode(arg) && isNode(arg.Integer) ? String(arg.Integer.ival ?? 0) : undefined);
+    const off = isNode(arg) && isNode(arg.Boolean) ? arg.Boolean.boolval !== true : /^(off|false|0)$/i.test(text ?? '');
+    return !off;
+  });
+}
+
+function constraintsOf(def: AstNode): AstNode[] {
+  return (Array.isArray(def.constraints) ? def.constraints : []).flatMap((c) => (isNode(c) && isNode(c.Constraint) ? [c.Constraint] : []));
+}
+
+/** Many subcommands have no location in the AST, so take them from the tokens. */
+function clauseTokens(ctx: Ctx, count: number): Token[][] {
   const tokens = lex(ctx.text, 'postgres').statements[0]?.tokens ?? [];
   let i = 2;
   if (tokens[i]?.text === 'IF') i += 2;
@@ -299,7 +515,28 @@ function clauseOffsets(ctx: Ctx, count: number): number[] {
   while (tokens[i]?.text === '.') i += 2;
   if (tokens[i]?.text === '*') i++;
   const parts = splitTopLevel(tokens.slice(i));
-  return parts.length === count ? parts.map((p) => ctx.base + (p[0]?.start ?? 0)) : [];
+  return parts.length === count ? parts : [];
+}
+
+/** Keywords that end the expression after DEFAULT. */
+const AFTER_DEFAULT = /^(NOT|NULL|UNIQUE|PRIMARY|CHECK|REFERENCES|CONSTRAINT|GENERATED|COLLATE|DEFERRABLE|INITIALLY)$/;
+
+/** Range from the keyword to the next constraint, without the keyword when skipKeyword is set. */
+function rangeAfter(ctx: Ctx, clause: Token[], keyword: string, skipKeyword: boolean, stop?: RegExp): SourceRange | undefined {
+  let depth = 0;
+  let from: number | undefined;
+  for (let i = 0; i < clause.length; i++) {
+    const t = clause[i]!;
+    if (t.type === 'op') depth += t.text === '(' ? 1 : t.text === ')' ? -1 : 0;
+    if (depth > 0 || t.type !== 'word') continue;
+    if (from === undefined) {
+      if (t.text === keyword) from = i + (skipKeyword ? 1 : 0);
+    } else if (stop?.test(t.text) && i > from && clause[i - 1]!.text !== 'SET') {
+      return { start: ctx.base + clause[from]!.start, end: ctx.base + clause[i - 1]!.end };
+    }
+  }
+  const first = from === undefined ? undefined : clause[from];
+  return first && { start: ctx.base + first.start, end: ctx.base + clause[clause.length - 1]!.end };
 }
 
 function constant(node: unknown): string | undefined {
@@ -311,21 +548,46 @@ function constant(node: unknown): string | undefined {
   return undefined;
 }
 
+const TIMEOUT_UNITS: Record<string, number> = { us: 0.001, ms: 1, s: 1000, min: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** The server rounds to whole milliseconds, and 0 means no timeout. */
 function isPositiveTimeout(value: string | undefined): boolean {
-  return value !== undefined && Number.parseFloat(value) > 0;
+  const m = /^\s*(\d+(?:\.\d*)?|\.\d+)\s*(us|ms|s|min|h|d)?\s*$/.exec(value ?? '');
+  return m !== null && Math.round(Number(m[1]) * TIMEOUT_UNITS[m[2] ?? 'ms']!) >= 1;
 }
 
-function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, offset: number): void {
-  const { ops, locks } = ctx.stmt;
+const SUPPORTED_ALTER = new Set(
+  (
+    'AddColumn DropColumn AlterColumnType SetNotNull DropNotNull ColumnDefault AddConstraint ValidateConstraint DropConstraint ' +
+    'SetStatistics SetOptions ResetOptions SetStorage SetCompression SetRelOptions ResetRelOptions ClusterOn DropCluster ' +
+    'AttachPartition DetachPartition DetachPartitionFinalize EnableTrig EnableAlwaysTrig EnableReplicaTrig EnableTrigAll EnableTrigUser ' +
+    'DisableTrig DisableTrigAll DisableTrigUser EnableRule EnableAlwaysRule EnableReplicaRule DisableRule EnableRowSecurity ' +
+    'DisableRowSecurity ForceRowSecurity NoForceRowSecurity ReplicaIdentity AddIdentity SetIdentity DropIdentity DropExpression ' +
+    'ChangeOwner DropOids AddInherit DropInherit SetLogged SetUnLogged SetTableSpace SetAccessMethod AlterConstraint'
+  )
+    .split(' ')
+    .map((x) => `AT_${x}`),
+);
+
+const CONSTRAINT_KINDS = {
+  CONSTR_FOREIGN: 'foreign',
+  CONSTR_CHECK: 'check',
+  CONSTR_UNIQUE: 'unique',
+  CONSTR_PRIMARY: 'primary',
+  CONSTR_EXCLUSION: 'exclude',
+  CONSTR_NOTNULL: 'not_null',
+} as const;
+
+function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Token[]): void {
+  const { ops, locks, unchecked, noTransaction } = ctx.stmt;
+  const offset = ctx.base + (clause[0]?.start ?? 0);
   const subtype = String(cmd.subtype);
   const name = String(cmd.name ?? '');
   const def = isNode(cmd.def) ? cmd.def : {};
   let lock: PgLock = WEAKER_LOCKS[subtype] ?? 'ACCESS EXCLUSIVE';
 
   if (subtype === 'AT_AddColumn' && isNode(def.ColumnDef)) {
-    const type = typeOf(def.ColumnDef.typeName);
-    const column = String(def.ColumnDef.colname);
-    ops.push({ op: 'add_column', table, column, offset, ...(type ? { type } : {}) });
+    collectAddColumn(def.ColumnDef, table, ctx, clause, offset);
   } else if (subtype === 'AT_DropColumn') {
     ops.push({ op: 'drop_column', table, column: name, offset });
   } else if (subtype === 'AT_AlterColumnType' && isNode(def.ColumnDef)) {
@@ -341,24 +603,111 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, offset: numb
     ops.push({ op: 'set_not_null', table, column: name, offset });
   } else if (subtype === 'AT_AddConstraint' && isNode(def.Constraint)) {
     const c = def.Constraint;
-    if (c.contype === 'CONSTR_FOREIGN') lock = 'SHARE ROW EXCLUSIVE';
-    const provesNotNull = c.contype === 'CONSTR_NOTNULL' ? strings(c.keys)[0] : notNullColumn(c.raw_expr);
-    ops.push({
-      op: 'add_constraint',
-      table,
-      notValid: Boolean(c.skip_validation),
-      offset,
-      ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
-      ...(provesNotNull !== undefined ? { provesNotNull } : {}),
-    });
+    const kind = Object.hasOwn(CONSTRAINT_KINDS, String(c.contype)) ? CONSTRAINT_KINDS[c.contype as keyof typeof CONSTRAINT_KINDS] : undefined;
+    if (kind === undefined) unchecked.push({ offset, what: 'This constraint' });
+    else {
+      if (kind === 'foreign') {
+        lock = 'SHARE ROW EXCLUSIVE';
+        locks.push({ table: relName(c.pktable), lock, what: 'ADD FOREIGN KEY' });
+      }
+      const provesNotNull = kind === 'not_null' ? strings(c.keys)[0] : notNullColumn(c.raw_expr);
+      const definition = rangeAfter(ctx, clause, { foreign: 'FOREIGN', check: 'CHECK', unique: 'UNIQUE', primary: 'PRIMARY', exclude: 'EXCLUDE', not_null: 'NOT' }[kind], false);
+      ops.push({
+        op: 'add_constraint',
+        table,
+        kind,
+        columns: strings(kind === 'foreign' ? c.fk_attrs : c.keys),
+        notValid: Boolean(c.skip_validation),
+        usingIndex: typeof c.indexname === 'string',
+        offset,
+        ...(definition ? { definition } : {}),
+        ...(kind === 'foreign' ? { references: relName(c.pktable) } : {}),
+        ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
+        ...(provesNotNull !== undefined ? { provesNotNull } : {}),
+      });
+    }
   } else if (subtype === 'AT_ValidateConstraint') {
     ops.push({ op: 'validate_constraint', table, name, offset });
   } else if (subtype === 'AT_DropConstraint') {
     ops.push({ op: 'drop_constraint', table, name, offset });
   } else if (subtype === 'AT_DetachPartition' && isNode(def.PartitionCmd) && def.PartitionCmd.concurrent) {
     lock = 'SHARE UPDATE EXCLUSIVE';
+    noTransaction.push({ offset, what: 'DETACH PARTITION CONCURRENTLY', insideBlock: ctx.insideBlock });
+  } else if (subtype === 'AT_AttachPartition' && isNode(def.PartitionCmd)) {
+    // Scanned under this lock, unless a CHECK already proves the bounds.
+    locks.push({ table: relName(def.PartitionCmd.name), lock: 'ACCESS EXCLUSIVE', what: 'ATTACH PARTITION' });
+    unchecked.push({ offset, what: 'ATTACH PARTITION' });
+  } else if (/^AT_Set(Logged|UnLogged|TableSpace|AccessMethod)$/.test(subtype)) {
+    const what = { AT_SetLogged: 'SET LOGGED', AT_SetUnLogged: 'SET UNLOGGED', AT_SetTableSpace: 'SET TABLESPACE' }[subtype] ?? 'SET ACCESS METHOD';
+    ops.push({ op: 'rewrite', table, kind: 'storage', what, offset });
+  } else if (subtype === 'AT_SetExpression') {
+    ops.push({ op: 'rewrite', table, kind: 'stored-column', what: 'SET EXPRESSION', column: name, offset });
+  } else if (!SUPPORTED_ALTER.has(subtype)) {
+    unchecked.push({ offset, what: 'This ALTER TABLE action' });
   }
   locks.push({ table, lock, what: 'ALTER TABLE' });
+}
+
+function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[], offset: number): void {
+  const { ops } = ctx.stmt;
+  const column = String(def.colname);
+  const type = typeOf(def.typeName) ?? { base: 'unknown', args: [] };
+  const constraints = constraintsOf(def);
+  const has = (kind: string): AstNode | undefined => constraints.find((c) => c.contype === kind);
+  const defaultValue = has('CONSTR_DEFAULT');
+  const serial = /^(big|small)?serial$/.test(type.base);
+  if (has('CONSTR_NOTNULL') || has('CONSTR_PRIMARY')) type.notNull = true;
+  if (defaultValue) type.hasDefault = true;
+  if (serial || has('CONSTR_IDENTITY')) type.autoIncrement = true;
+  const generated = has('CONSTR_GENERATED');
+  if (generated) type.generated = generated.generated_kind === 'v' ? 'VIRTUAL' : 'STORED';
+  ops.push({ op: 'add_column', table, column, type, offset });
+
+  const rewrite = (kind: Extract<Statement['ops'][number], { op: 'rewrite' }>['kind'], what: string): void => {
+    const defaultRange = defaultValue && rangeAfter(ctx, clause, 'DEFAULT', true, AFTER_DEFAULT);
+    ops.push({ op: 'rewrite', table, kind, what, column, type, offset, notNull: Boolean(type.notNull), ...(defaultRange ? { defaultRange } : {}) });
+  };
+  if (type.autoIncrement) rewrite('sequence', serial ? type.base.toUpperCase() : 'GENERATED AS IDENTITY');
+  else if (generated && generated.generated_kind !== 'v') rewrite('stored-column', 'GENERATED ... STORED');
+  else if (defaultValue) {
+    const volatility = volatilityOf(defaultValue.raw_expr);
+    if (volatility === 'volatile') rewrite('volatile-default', 'volatile DEFAULT');
+    else if (volatility === 'unknown') rewrite('unknown-default', 'DEFAULT');
+    else ops.push({ op: 'rewrite', table, kind: 'domain', what: type.base, column, type, offset });
+  } else ops.push({ op: 'rewrite', table, kind: 'domain', what: type.base, column, type, offset });
+
+  for (const c of constraints) {
+    const kind = Object.hasOwn(CONSTRAINT_KINDS, String(c.contype)) ? CONSTRAINT_KINDS[c.contype as keyof typeof CONSTRAINT_KINDS] : undefined;
+    if (kind === undefined || kind === 'not_null') continue;
+    const keyword = { foreign: 'REFERENCES', check: 'CHECK', unique: 'UNIQUE', primary: 'PRIMARY', exclude: 'EXCLUDE' }[kind];
+    const definition = rangeAfter(ctx, clause, keyword, false, /^(NOT|NULL|UNIQUE|PRIMARY|CHECK|REFERENCES|CONSTRAINT|GENERATED|COLLATE|DEFAULT)$/);
+    if (kind === 'foreign') ctx.stmt.locks.push({ table: relName(c.pktable), lock: 'SHARE ROW EXCLUSIVE', what: 'ADD COLUMN ... REFERENCES' });
+    ops.push({
+      op: 'add_constraint',
+      table,
+      kind,
+      columns: [column],
+      inlineColumn: column,
+      // Without a default every value is NULL, so PostgreSQL does not check the foreign key.
+      notValid: kind === 'foreign' && !defaultValue,
+      offset,
+      ...(definition ? { definition } : {}),
+      ...(kind === 'foreign' ? { references: relName(c.pktable) } : {}),
+      ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
+    });
+  }
+}
+
+function volatilityOf(expr: unknown): 'fixed' | 'unknown' | 'volatile' {
+  let result: 'fixed' | 'unknown' | 'volatile' = 'fixed';
+  walk(expr, (n) => {
+    if (!isNode(n.FuncCall)) return;
+    const names = strings(n.FuncCall.funcname);
+    const fn = names.at(-1) ?? '';
+    if (VOLATILE_FUNCTIONS.has(fn)) result = 'volatile';
+    else if (result === 'fixed' && !FIXED_FUNCTIONS.has(fn)) result = 'unknown';
+  });
+  return result;
 }
 
 /** Column proven not null by an expression such as "a IS NOT NULL [AND ...]". */
@@ -461,6 +810,7 @@ function hasEquality(where: unknown): boolean {
 
 function whereState(where: unknown): 'missing' | 'constant' | 'present' {
   if (!where) return 'missing';
+  if (isAlwaysTrue(where)) return 'constant';
   let dynamic = false;
   walk(where, (n) => {
     for (const key of ['ColumnRef', 'ParamRef', 'FuncCall', 'SubLink', 'CurrentOfExpr', 'SQLValueFunction']) {
@@ -469,6 +819,25 @@ function whereState(where: unknown): 'missing' | 'constant' | 'present' {
     return !dynamic;
   });
   return dynamic ? 'present' : 'constant';
+}
+
+/** Conditions such as id = id, or x = 1 OR 1 = 1. Anything else is taken as selective. */
+function isAlwaysTrue(node: unknown, depth = 0): boolean {
+  if (!isNode(node) || depth > 50) return false;
+  if (isNode(node.A_Const)) return isNode(node.A_Const.boolval) && node.A_Const.boolval.boolval === true;
+  if (isNode(node.BoolExpr) && Array.isArray(node.BoolExpr.args)) {
+    const { boolop, args } = node.BoolExpr;
+    if (boolop === 'OR_EXPR') return (args as unknown[]).some((a) => isAlwaysTrue(a, depth + 1));
+    return boolop === 'AND_EXPR' && (args as unknown[]).every((a) => isAlwaysTrue(a, depth + 1));
+  }
+  const e = node.A_Expr;
+  if (!isNode(e) || !/^AEXPR_(OP|LIKE|NOT_DISTINCT)$/.test(String(e.kind)) || !/^(=|<=|>=|~~)$/.test(strings(e.name)[0] ?? '')) return false;
+  const shape = (n: unknown): string | undefined => {
+    if (!isNode(n) || !(isNode(n.ColumnRef) || isNode(n.A_Const))) return undefined;
+    return JSON.stringify(n, (key, value: unknown) => (key === 'location' ? undefined : value));
+  };
+  const left = shape(e.lexpr);
+  return left !== undefined && left === shape(e.rexpr);
 }
 
 function columnIn(node: unknown): string | undefined {
@@ -611,6 +980,8 @@ function analyzeDoBlock(text: string, node: AstNode, ctx: Ctx, depth: number): v
       ctx.stmt.locks.push(...sub.locks);
       ctx.stmt.session.push(...sub.session);
       ctx.stmt.unanalyzed.push(...sub.unanalyzed);
+      ctx.stmt.unchecked.push(...sub.unchecked);
+      ctx.stmt.noTransaction.push(...sub.noTransaction);
     } catch (e) {
       unsupported(e instanceof SqlParseError ? e.reason : 'This statement could not be parsed.', inner);
     }

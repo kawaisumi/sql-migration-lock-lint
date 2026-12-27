@@ -8,6 +8,8 @@ export interface Finding {
   /** Offset in the source file. */
   offset: number;
   severity?: Severity;
+  /** Table the finding is about. Lowers the severity when the table may be new. */
+  table?: string;
   lockImpact: LockImpact;
   safeRewriteGuide: SafeRewriteGuide;
 }
@@ -19,11 +21,14 @@ export interface RuleContext {
   versionGiven: boolean;
   mode: LintMode;
   history: SchemaHistory;
+  /** Offsets of the actions in this statement that an earlier rule already reported. */
+  reported: ReadonlySet<number>;
   /** The table was created earlier in this file, so nothing can be blocked on it. */
   isNewTable(table: string): boolean;
   isNewIndex(name: string): boolean;
   inTransaction: boolean;
-  lockTimeoutSet: boolean;
+  /** 'maybe': SET LOCAL, which only works if the migration tool opens a transaction. */
+  lockTimeoutSet: boolean | 'maybe';
   foreignKeyChecks: boolean;
   /** True when a comment suppresses this rule at the offset. */
   isSuppressed(offset: number): boolean;

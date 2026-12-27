@@ -1,4 +1,5 @@
 import type { Dialect } from '../types.js';
+import type { Version } from '../version.js';
 
 export interface Token {
   type: 'word' | 'quoted' | 'string' | 'number' | 'op';
@@ -35,12 +36,19 @@ const WORD_START = /[A-Za-z_\u0080-\uffff]/;
 const WORD = /[A-Za-z0-9_$\u0080-\uffff]/;
 const SPACE = /[\s\u00a0\ufeff]/;
 
+/** Decides which MySQL version comments run. */
+export interface Server {
+  version: Version;
+  /** False when the version is only assumed. */
+  given: boolean;
+}
+
 /**
  * Splits a file into statements. Knows about strings, quoted identifiers,
  * comments, dollar quoting, MySQL executable comments, DELIMITER, Drizzle
  * breakpoints and BEGIN ATOMIC bodies.
  */
-export function lex(sql: string, dialect: Dialect): LexResult {
+export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
   const statements: RawStatement[] = [];
   const comments: Comment[] = [];
   const mysql = dialect === 'mysql';
@@ -102,8 +110,10 @@ export function lex(sql: string, dialect: Dialect): LexResult {
       (dashes && (!mysql || breakpoint || i + 2 >= n || /[\s\u0000-\u001f]/.test(sql[i + 2]!))) ||
       (mysql && c === '#')
     ) {
-      let end = sql.indexOf('\n', i);
-      if (end === -1) end = n;
+      // PostgreSQL also ends a comment at a bare carriage return. MySQL does not.
+      const eol = mysql ? /\n/g : /[\r\n]/g;
+      eol.lastIndex = i;
+      const end = eol.exec(sql)?.index ?? n;
       comments.push({ start: i, end, text: sql.slice(i + (c === '#' ? 1 : 2), end).trim() });
       if (breakpoint) flush();
       i = end;
@@ -112,8 +122,14 @@ export function lex(sql: string, dialect: Dialect): LexResult {
 
     if (c === '/' && next === '*') {
       // MySQL runs the content of /*! ... */, so it has to be linted.
-      const exec = mysql ? /^\/\*!\d{0,6}/.exec(sql.slice(i, i + 10)) : null;
-      if (exec) {
+      const exec = mysql ? /^\/\*!(\d{5,6})?/.exec(sql.slice(i, i + 10)) : null;
+      const needed = Number(exec?.[1] ?? 0);
+      const runs = !server || needed <= server.version[0] * 10000 + server.version[1] * 100 + server.version[2];
+      if (exec && !runs && !server.given) {
+        fail(i, 'This statement contains a comment that only newer MySQL versions run. Pass the version of the server.');
+      }
+      // Not run by this server, so it is an ordinary comment below.
+      if (exec && (runs || !server.given)) {
         inExecutableComment = true;
         i += exec[0].length;
         continue;
@@ -125,7 +141,7 @@ export function lex(sql: string, dialect: Dialect): LexResult {
         if (sql[i] === '*' && sql[i + 1] === '/') {
           level--;
           i += 2;
-        } else if (!mysql && sql[i] === '/' && sql[i + 1] === '*') {
+        } else if ((!mysql || (exec && level === 1)) && sql[i] === '/' && sql[i + 1] === '*') {
           level++;
           i += 2;
         } else i++;
@@ -240,18 +256,6 @@ export function blankNonTokens(stmt: RawStatement, sql: string): string {
   for (const t of stmt.tokens) {
     out += sql.slice(at, t.start).replace(/[^\r\n]/g, ' ') + t.raw;
     at = t.end;
-  }
-  return out;
-}
-
-/** Statement text that is safe to show: no comments, no literal values. */
-export function maskedText(stmt: RawStatement): string {
-  let out = '';
-  let previous: Token | undefined;
-  for (const t of stmt.tokens) {
-    if (previous && t.start > previous.end) out += ' ';
-    out += t.type === 'string' ? "'***'" : t.raw;
-    previous = t;
   }
   return out;
 }

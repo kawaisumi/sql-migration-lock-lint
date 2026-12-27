@@ -13,6 +13,6 @@ ALTER TABLE users MODIFY nick VARCHAR(100), ALGORITHM=INPLACE, LOCK=NONE; -- exp
 ALTER TABLE users MODIFY bio VARCHAR(500) NOT NULL, ALGORITHM=INPLACE, LOCK=NONE; -- ok: mysql/unsafe-column-type-change
 ALTER TABLE users MODIFY bio VARCHAR(400) NOT NULL, ALGORITHM=INPLACE, LOCK=NONE; -- expect: mysql/unsafe-column-type-change
 ALTER TABLE users MODIFY role ENUM('a','b','c') NOT NULL, ALGORITHM=INSTANT; -- ok: mysql/unsafe-column-type-change
-ALTER TABLE users MODIFY role ENUM('c','a','b') NOT NULL, ALGORITHM=INPLACE; -- expect: mysql/unsafe-column-type-change, mysql/missing-lock-clause
+ALTER TABLE users MODIFY role ENUM('c','a','b') NOT NULL, ALGORITHM=INPLACE; -- expect: mysql/unsafe-column-type-change
 ALTER TABLE users MODIFY age INT NOT NULL, ALGORITHM=INPLACE, LOCK=NONE; -- ok: mysql/unsafe-column-type-change
 ALTER TABLE users MODIFY age BIGINT, ALGORITHM=INPLACE, LOCK=NONE; -- expect: mysql/unsafe-column-type-change

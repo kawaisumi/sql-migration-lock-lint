@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { EngineHost } from 'sql-migration-lock-lint-core/node';
 import pkg from '../package.json' with { type: 'json' };
-import { EngineHost } from './engine-host.js';
 import { createServer } from './server.js';
 
 const USAGE = `sql-migration-lock-lint-mcp [--root <directory>]

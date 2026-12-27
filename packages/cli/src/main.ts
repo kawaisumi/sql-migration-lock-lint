@@ -1,22 +1,24 @@
 import { Command, CommanderError } from 'commander';
 import {
-  initialize,
-  lint,
   MAX_INPUT_LENGTH,
+  notChecked,
   resolveVersion,
   ruleCatalog,
-  SchemaHistory,
   type LintMode,
   type Severity,
 } from 'sql-migration-lock-lint-core';
+import { EngineHost, LintFailure } from 'sql-migration-lock-lint-core/node';
 import pkg from '../package.json' with { type: 'json' };
 import { loadConfig, parseDialect, parseFailOn } from './config.js';
-import { collectFiles, decode, displayPath, readSqlFile, UsageError } from './files.js';
+import { collectFiles, decode, displayPath, earlierFiles, readSqlFile, UsageError } from './files.js';
 import { format, type FileResult, type Format } from './format.js';
 
 /** 0: nothing at or above --fail-on, 1: findings, 2: the check itself did not run. */
 const EXIT = { ok: 0, findings: 1, usage: 2 } as const;
 const RANK: Record<Severity | 'never', number> = { info: 0, warning: 1, error: 2, never: 3 };
+
+/** Generous, but a CI job must not hang on one file. */
+const LIMITS = { fileMs: 60_000, memoryMb: 2048 };
 
 interface LintFlags {
   dialect?: string;
@@ -25,6 +27,7 @@ interface LintFlags {
   failOn?: string;
   format: string;
   config?: string;
+  history?: string;
   color: boolean;
 }
 
@@ -56,21 +59,29 @@ async function runLint(targets: string[], flags: LintFlags): Promise<number> {
 
   const stdin = targets.length === 0 || (targets.length === 1 && targets[0] === '-');
   if (stdin && process.stdin.isTTY) throw new UsageError('Pass a file or directory, or pipe SQL into the command.');
-  const inputs = stdin ? ['stdin.sql'] : collectFiles(targets);
+  const { files, links } = stdin ? { files: ['stdin.sql'], links: [] } : collectFiles(targets);
+  const earlier = flags.history === undefined ? [] : earlierFiles(flags.history, files);
+  const sources = [
+    ...earlier.map((path) => ({ name: displayPath(path), sql: readSqlFile(path), historyOnly: true })),
+    ...(stdin ? [{ name: 'stdin.sql', sql: await readStdin() }] : files.map((path) => ({ name: displayPath(path), sql: readSqlFile(path) }))),
+  ];
 
-  await initialize();
-  const history = new SchemaHistory();
+  const engine = new EngineHost(new URL('./worker.js', import.meta.url), LIMITS);
   const results: FileResult[] = [];
-  for (const path of inputs) {
-    const sql = stdin ? await readStdin() : readSqlFile(path);
-    const result = lint(sql, {
-      dialect,
-      mode: flags.mode as LintMode,
-      history,
-      ...(version !== undefined ? { version } : {}),
-      ...(config.rules ? { rules: config.rules } : {}),
-    });
-    results.push({ file: stdin ? path : displayPath(path), ...result });
+  try {
+    const options = { dialect, mode: flags.mode as LintMode, ...(version !== undefined ? { version } : {}), ...(config.rules ? { rules: config.rules } : {}) };
+    const linted = await engine.lint({ files: sources, options });
+    linted.forEach((result, i) => results.push({ file: sources[earlier.length + i]!.name, ...result }));
+  } catch (e) {
+    if (!(e instanceof LintFailure)) throw e;
+    throw new UsageError(`${sources[e.fileIndex ?? 0]?.name ?? 'The input'}: ${e.message}`);
+  } finally {
+    await engine.close();
+  }
+  for (const link of links) {
+    const diagnostics = [notChecked('Symbolic links that leave the directory are not followed.')];
+    const { version: text } = results[0] ?? { version: version ?? '' };
+    results.push({ file: displayPath(link), dialect, version: text, statements: 0, verdict: 'unsafe', diagnostics });
   }
 
   await write(format(results, flags.format as Format, flags.color && useColor()));
@@ -84,7 +95,8 @@ function useColor(): boolean {
 
 function write(text: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
+    // A reader that went away (head, less) does not change the result.
+    process.stdout.write(text, (error) => (error && (error as NodeJS.ErrnoException).code !== 'EPIPE' ? reject(error) : resolve()));
   });
 }
 
@@ -132,6 +144,7 @@ async function main(argv: string[]): Promise<number> {
     .option('--fail-on <severity>', 'exit with 1 at this severity: error, warning, info or never (default: error)')
     .option('-f, --format <format>', 'text, json or sarif', 'text')
     .option('-c, --config <path>', 'configuration file (default: nearest .locklintrc.json)')
+    .option('--history <dir>', 'migration directory whose earlier files are read first, but not reported')
     .option('--no-color', 'plain text output')
     .action(async (paths: string[], flags: LintFlags) => {
       exit = await runLint(paths, flags);
@@ -156,9 +169,7 @@ async function main(argv: string[]): Promise<number> {
 }
 
 process.stdout.on('error', (e: NodeJS.ErrnoException) => {
-  // The reader (head, less) went away.
-  if (e.code === 'EPIPE') process.exit(EXIT.ok);
-  throw e;
+  if (e.code !== 'EPIPE') throw e;
 });
 
 try {

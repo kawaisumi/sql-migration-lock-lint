@@ -1,3 +1,4 @@
+import { namePart } from '../sql-text.js';
 import { SqlParseError } from './error.js';
 import type { Token } from './lexer.js';
 
@@ -16,6 +17,15 @@ export class Cursor {
 
   get offset(): number {
     return this.tokens[this.at]?.start ?? this.endOffset;
+  }
+
+  /** End of the last token read. */
+  get previousEnd(): number {
+    return this.tokens[this.at - 1]?.end ?? this.offset;
+  }
+
+  rest(): Token[] {
+    return this.tokens.slice(this.at);
   }
 
   peek(ahead = 0): Token | undefined {
@@ -50,7 +60,7 @@ export class Cursor {
   /** Plain or quoted identifier, unquoted. */
   ident(): string {
     const t = this.next();
-    if (t.type === 'quoted') return t.raw.slice(1, -1).replaceAll('``', '`');
+    if (t.type === 'quoted') return namePart(t.raw.slice(1, -1).replaceAll('``', '`'));
     if (t.type === 'word') return t.raw;
     this.at--;
     return this.fail('Expected an identifier.');

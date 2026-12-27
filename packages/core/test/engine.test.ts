@@ -42,7 +42,7 @@ describe('lock impact', () => {
     ['ALTER TABLE t MODIFY a BIGINT', my28, 'mysql/unsafe-column-type-change', 'SHARED', false, true, 'possible'],
     ['ALTER TABLE t ADD a INT AFTER b', my28, 'mysql/add-column-position-lock', 'ONLINE_REBUILD', false, false, true],
     ['ALTER TABLE t DROP a', my28, 'mysql/drop-column-rebuild', 'ONLINE_REBUILD', false, false, true],
-    ['ALTER TABLE t ADD INDEX i (a)', my28, 'mysql/missing-lock-clause', 'UNKNOWN', false, true, 'possible'],
+    ['ALTER TABLE t ADD INDEX i (a)', my28, 'mysql/missing-lock-clause', 'METADATA_ONLY', false, false, false],
     ['ALTER TABLE t ADD CHECK (a > 0)', my28, 'mysql/missing-lock-clause', 'SHARED', false, true, true],
     ['CREATE INDEX i ON t (a)', pg, 'pg/require-concurrent-index', 'SHARE', false, true, false],
     ['DROP INDEX i', pg, 'pg/require-concurrent-index', 'ACCESS EXCLUSIVE', true, true, false],
@@ -67,19 +67,20 @@ describe('safeRewriteGuide', () => {
         const sql = d.safeRewriteGuide.sql;
         expect(d.safeRewriteGuide.steps.length).toBeGreaterThan(0);
         if (sql === undefined || d.ruleId === 'INVALID_SUPPRESSION') continue;
-        const fragment = !/^(ALTER|CREATE|DROP|SET|UPDATE|DELETE|DO|BEGIN)\b/.test(sql);
+        const fragment = !/^(ALTER|CREATE|DROP|SET|UPDATE|DELETE|DO|BEGIN|REINDEX|VACUUM|REFRESH)\b/.test(sql);
         const text = fragment ? `SELECT * FROM t ${sql.startsWith('WHERE') ? '' : 'WHERE '}${sql};` : sql;
         const again = lint(text, f.options).diagnostics.filter((x) => x.ruleId === d.ruleId || x.ruleId === 'PARSE_ERROR');
         expect(again, `${f.name}:${d.line} ${d.ruleId}\n${text}`).toEqual([]);
         checked++;
       }
     }
-    expect(checked).toBeGreaterThan(40);
+    expect(checked).toBeGreaterThan(50);
   });
 
   it('does not offer a clause as the fix for a real type change', () => {
-    const d = only('ALTER TABLE t MODIFY a BIGINT;', { dialect: 'mysql', version: '8.0.36' }, 'mysql/missing-lock-clause');
-    expect(d.safeRewriteGuide.sql).toBeUndefined();
+    const { diagnostics } = lint('ALTER TABLE t MODIFY a BIGINT;', { dialect: 'mysql', version: '8.0.36' });
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]!.safeRewriteGuide.sql).toBeUndefined();
   });
 
   it('never combines INSTANT with a LOCK clause, which MySQL rejects', () => {
@@ -186,8 +187,10 @@ describe('catalog', () => {
         const doc = rule.docs[dialect]!;
         expect(doc, rule.id).toBeDefined();
         if (rule.id === 'INVALID_SUPPRESSION') continue;
-        expect(ids(doc.unsafe, { dialect }), rule.id).toContain(rule.id);
-        expect(ids(doc.safe, { dialect }), rule.id).not.toContain(rule.id);
+        const version = /on (8\.0\.\d+)$/.exec(doc.unsafe)?.[1];
+        const o = { dialect, ...(version ? { version } : {}) };
+        expect(ids(doc.unsafe, o), rule.id).toContain(rule.id);
+        expect(ids(doc.safe, o), rule.id).not.toContain(rule.id);
       }
     }
   });

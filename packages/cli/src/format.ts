@@ -30,15 +30,25 @@ function toText(results: FileResult[], color: boolean): string {
   const paint = (code: number, s: string): string => (color ? `\u001b[${code}m${s}\u001b[0m` : s);
   const severityColor = { error: 31, warning: 33, info: 36 } as const;
   const out: string[] = [];
+  // Most findings of a rule share their explanation, so it is printed once.
+  const seen = new Set<string>();
+  const once = (label: string, text: string): string[] => {
+    if (seen.has(text)) return [];
+    seen.add(text);
+    return [`  ${paint(2, label)} ${text}`];
+  };
   for (const r of results) {
     for (const d of r.diagnostics) {
       out.push(
         `${paint(1, `${r.file}:${d.line}:${d.column}`)}  ${paint(severityColor[d.severity], d.severity)}  ${paint(2, d.ruleId)}`,
         `  ${d.message}`,
-        `  ${paint(2, 'why ')} ${d.reason}`,
-        `  ${paint(2, 'lock')} ${d.lockImpact.summary}`,
-        `  ${paint(2, 'fix ')} ${d.safeRewriteGuide.summary}`,
+        ...once('why ', d.reason),
+        ...once('lock', d.lockImpact.summary),
+        ...once('fix ', d.safeRewriteGuide.summary),
+        // Without SQL to run, the steps are the answer.
+        ...(d.safeRewriteGuide.sql ? [] : d.safeRewriteGuide.steps.flatMap((s) => once('   -', s))),
         ...(d.safeRewriteGuide.sql?.split('\n').map((l) => `       ${paint(32, l)}`) ?? []),
+        ...(d.safeRewriteGuide.template ? [`  ${paint(2, 'template, fill in every <...> first:')}`].concat(d.safeRewriteGuide.template.split('\n').map((l) => `       ${paint(33, l)}`)) : []),
         '',
       );
     }
@@ -54,6 +64,9 @@ function toText(results: FileResult[], color: boolean): string {
   );
   return `${out.join('\n')}\n`;
 }
+
+/** SARIF viewers turn [text](url) in a message into a link, and names come from the SQL. */
+const escapeLinks = (text: string): string => text.replace(/[\\[\]]/g, '\\$&');
 
 const SARIF_LEVEL = { error: 'error', warning: 'warning', info: 'note' } as const;
 
@@ -93,7 +106,7 @@ function toSarif(results: FileResult[]): object {
             ruleId: d.ruleId,
             ruleIndex: index.get(d.ruleId),
             level: SARIF_LEVEL[d.severity],
-            message: { text: `${d.message} ${d.lockImpact.summary} Fix: ${d.safeRewriteGuide.summary}` },
+            message: { text: escapeLinks(`${d.message} ${d.lockImpact.summary} Fix: ${d.safeRewriteGuide.summary}`) },
             locations: [
               {
                 physicalLocation: {

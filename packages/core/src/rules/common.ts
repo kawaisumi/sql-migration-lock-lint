@@ -26,7 +26,7 @@ export const dmlWithoutWhere: Rule = {
   docs: same({
     title: 'UPDATE or DELETE without WHERE changes every row',
     why: 'A missing WHERE is usually a mistake. Even when it is intended, one statement locks every row until commit, bloats the undo log or the table, and makes replicas lag.',
-    versionNotes: ['Applies to every version. A condition without columns, such as WHERE 1 = 1, counts as missing.'],
+    versionNotes: ['Applies to every version. A condition that is always true, such as WHERE 1 = 1 or id = id, counts as missing.'],
     unsafe: "UPDATE users SET plan = 'free';",
     safe: "UPDATE users SET plan = 'free' WHERE id BETWEEN 1 AND 10000; -- repeat per range",
     references: [
@@ -38,13 +38,12 @@ export const dmlWithoutWhere: Rule = {
     return stmt.facts.flatMap((f): Finding[] => {
       if (f.fact !== 'dml' || f.where === 'present') return [];
       const table = quoteName(f.table, stmt.dialect);
-      const batch =
-        f.verb === 'DELETE'
-          ? `DELETE FROM ${table} WHERE id BETWEEN 1 AND 10000;`
-          : `UPDATE ${table} SET /* same assignments */ id = id WHERE id BETWEEN 1 AND 10000;`;
+      const range = 'WHERE <primary key> BETWEEN <first id> AND <last id>;';
+      const batch = f.verb === 'DELETE' ? `DELETE FROM ${table} ${range}` : `UPDATE ${table} SET <your assignments> ${range}`;
       return [
         {
           offset: f.offset,
+          table: f.table,
           message: `${f.verb} on ${displayName(f.table)} ${f.where === 'missing' ? 'has no WHERE clause' : 'has a WHERE clause that is always the same for every row'}.`,
           reason: 'The statement changes every row and holds all row locks until the transaction ends.',
           lockImpact: {
@@ -58,10 +57,10 @@ export const dmlWithoutWhere: Rule = {
             summary: 'Add the intended filter, or process the table in primary-key batches.',
             steps: [
               'If only some rows are meant, add the missing condition.',
-              'If all rows are meant, loop over primary-key ranges and commit after each batch (see sql).',
+              'If all rows are meant, loop over primary-key ranges and commit after each batch, as in template.',
               ...(f.verb === 'DELETE' ? ['To empty a table completely, TRUNCATE is faster but takes an exclusive lock.'] : []),
             ],
-            sql: batch,
+            template: batch,
           },
         },
       ];
@@ -78,8 +77,8 @@ function sargableGuide(fn: string, column: string, dialect: Dialect): SafeRewrit
   if (DATE_FUNCTIONS.test(fn)) {
     return {
       summary: 'Compare the bare column with a half-open range.',
-      steps: ['Move the calculation to the constant side, as in sql. The index on the column can then be used.'],
-      sql: `${col} >= '2026-01-01' AND ${col} < '2026-01-02'`,
+      steps: ['Move the calculation to the constant side, as in template. The index on the column can then be used.'],
+      template: `${col} >= <start> AND ${col} < <start of the next period>`,
     };
   }
   const isCase = /^(lower|upper|lcase|ucase)$/i.test(fn);
@@ -95,7 +94,7 @@ function sargableGuide(fn: string, column: string, dialect: Dialect): SafeRewrit
         : []),
       `Rewrite the condition so ${col} stands alone on one side.`,
       dialect === 'mysql'
-        ? `Or add an index on the expression (8.0.13+): ALTER TABLE <table> ADD INDEX ${name} ((${expression})), ALGORITHM=INPLACE, LOCK=NONE;`
+        ? `Or add an index on the expression (8.0.13+): ALTER TABLE <table> ADD INDEX ${name} ((${expression})), ALGORITHM=INPLACE, LOCK=SHARED; (blocks writes while it builds)`
         : `Or add an index on the expression: CREATE INDEX CONCURRENTLY ${name} ON <table> (${expression});`,
       'When such an index exists, add: -- lock-lint-ignore sql/non-sargable-predicate: <index name>',
     ],
@@ -172,13 +171,13 @@ export const leadingWildcardLike: Rule = {
           safeRewriteGuide: {
             summary: `Search by prefix, or use a ${mysql ? 'FULLTEXT (ngram)' : 'pg_trgm'} index for substring search.`,
             steps: [
-              `If a prefix search is enough, remove the leading wildcard: ${column} LIKE 'keyword%'.`,
+              `If a prefix search is enough, remove the leading wildcard, as in template.`,
               mysql
-                ? `For substring search: ALTER TABLE <table> ADD FULLTEXT INDEX ${index}_ft (${column}) WITH PARSER ngram, ALGORITHM=INPLACE, LOCK=SHARED; (blocks writes while it builds), then MATCH (${column}) AGAINST ('keyword' IN BOOLEAN MODE).`
+                ? `For substring search: ALTER TABLE <table> ADD FULLTEXT INDEX ${index}_ft (${column}) WITH PARSER ngram, ALGORITHM=INPLACE, LOCK=SHARED; (blocks writes while it builds), then MATCH (${column}) AGAINST (<keyword> IN BOOLEAN MODE).`
                 : `For substring search: CREATE EXTENSION IF NOT EXISTS pg_trgm; CREATE INDEX CONCURRENTLY ${index}_trgm ON <table> USING gin (${column} gin_trgm_ops);`,
               ...(mysql ? [] : ['When such an index exists, add: -- lock-lint-ignore sql/leading-wildcard-like: <index name>']),
             ],
-            sql: `${column} LIKE 'keyword%'`,
+            template: `${column} LIKE <prefix followed by %>`,
           },
         },
       ];
@@ -216,7 +215,7 @@ export const limitWithoutOrderBy: Rule = {
       const guide: SafeRewriteGuide = {
         summary: 'Order by a unique key and continue after the last row seen (keyset pagination).',
         steps: ['Sort by a unique, indexed column.', 'Pass the last key of the previous page instead of an OFFSET.'],
-        sql: 'WHERE id > /* last id of the previous page */ 0 ORDER BY id LIMIT 20',
+        template: 'WHERE <unique key> > <last key of the previous page> ORDER BY <unique key> LIMIT <page size>',
       };
       if (f.rowOffset !== undefined && f.rowOffset > maxOffset) {
         return [
