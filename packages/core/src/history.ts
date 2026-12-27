@@ -207,7 +207,7 @@ export class SchemaHistory {
       }
       case 'add_constraint': {
         // A CHECK that is valid from the start also proves it, but its own scan already ran under the lock.
-        if (op.name && op.provesNotNull && op.notValid) {
+        if (op.name && op.provesNotNull && op.notValid && !op.maybeOld) {
           this.notNullChecks.set(`${this.resolve(op.table)}\0${op.name}`, op.provesNotNull);
         }
         if (op.kind === 'primary' || op.kind === 'unique') {
@@ -225,6 +225,10 @@ export class SchemaHistory {
         if (column) this.provenNotNull.set(key, column);
         break;
       }
+      case 'rename_constraint':
+        // Its new name may be one that is recorded for another constraint.
+        this.dropProofs(this.resolve(op.table));
+        break;
       case 'drop_constraint': {
         const key = `${this.resolve(op.table)}\0${op.name}`;
         this.notNullChecks.delete(key);

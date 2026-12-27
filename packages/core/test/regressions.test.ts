@@ -718,4 +718,9 @@ describe('safe needs a construct that is known', () => {
     expect(all(timeout + sql, { ...pg, singleTransaction: false }).map((d) => d.message)).toEqual([]);
     expect(verdict("CREATE TEMP TABLE k (a int); INSERT INTO pg_temp.k VALUES (1);")).toBe('safe');
   });
+
+  it.each([
+    "DO $$ BEGIN ALTER TABLE users ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$; ALTER TABLE users DROP CONSTRAINT c;",
+    'ALTER TABLE users ADD CONSTRAINT c2 CHECK (a IS NOT NULL) NOT VALID; ALTER TABLE users RENAME CONSTRAINT c2 TO c3; ALTER TABLE users RENAME CONSTRAINT c TO c2; ALTER TABLE users DROP CONSTRAINT c2;',
+  ])('a helper check never vouches for an older constraint: %s', (sql) => expect(verdict(timeout + sql, { ...pg, singleTransaction: false })).toBe('unchecked'));
 });

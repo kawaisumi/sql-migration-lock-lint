@@ -419,6 +419,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'RENAME COLUMN' });
     } else if (/^OBJECT_(TABCONSTRAINT|TRIGGER|POLICY|RULE)$/.test(String(rename.renameType))) {
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'RENAME' });
+      if (kind === 'TABCONSTRAINT') ops.push({ op: 'rename_constraint', table, offset });
     }
     return;
   }
@@ -840,6 +841,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
         ...(kind === 'foreign' ? { references: relName(c.pktable), cascades: [c.fk_del_action, c.fk_upd_action].some((a) => /^[cnd]$/.test(String(a))) } : {}),
         ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
         ...(provesNotNull !== undefined ? { provesNotNull } : {}),
+        ...(ctx.insideBlock ? { maybeOld: true } : {}),
       });
     }
   } else if (subtype === 'AT_ValidateConstraint') {

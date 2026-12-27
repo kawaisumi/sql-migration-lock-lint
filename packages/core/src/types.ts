@@ -237,8 +237,11 @@ export type DdlOp = OpBase &
         /** Source range of the definition, without CONSTRAINT <name>. */
         definition?: SourceRange;
         provesNotNull?: string;
+        /** Added inside a DO block, which can catch the error when the name is taken. */
+        maybeOld?: boolean;
       }
     | { op: 'validate_constraint'; table: string; name: string }
+    | { op: 'rename_constraint'; table: string }
     | { op: 'drop_constraint'; table: string; name: string }
     | { op: 'create_index'; table: string; name?: string; ifNotExists?: boolean; concurrently: boolean; expressions: string[]; index?: IndexDef }
     | { op: 'rename_index'; from: string; to: string }
