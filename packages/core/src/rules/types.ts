@@ -1,5 +1,5 @@
 import type { SchemaHistory } from '../history.js';
-import type { Dialect, LintMode, LockImpact, PgLock, SafeRewriteGuide, Severity, Statement } from '../types.js';
+import type { Dialect, LintMode, LockImpact, PgLock, SafeRewriteGuide, Severity, Statement, Runner } from '../types.js';
 import type { Version } from '../version.js';
 
 export interface Finding {
@@ -41,6 +41,8 @@ export interface RuleContext {
   inTransaction: boolean;
   /** inTransaction comes from the singleTransaction setting, not from BEGIN. */
   assumedTransaction: boolean;
+  /** Set when the transaction comes from the tool that runs the file. */
+  runner: Runner | undefined;
   /** Nobody said whether the migration tool opens a transaction. heldLocks is filled as if it did. */
   maybeTransaction: boolean;
   /** A comment in the file switches the transaction off, against the setting. */

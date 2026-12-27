@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "repository": { "type": "git", "url": "git+https://github.com/kawaisumi/sql-migration-lock-lint.git", "directory": "packages/cli" },
-  "keywords": ["sql", "migration", "linter", "sql-linter", "migration-linter", "mysql", "postgresql", "postgres", "online-ddl", "table-lock", "zero-downtime", "sarif", "ci"],
+  "keywords": ["sql", "migration", "linter", "sql-linter", "migration-linter", "prisma", "drizzle", "mysql", "postgresql", "postgres", "online-ddl", "table-lock", "zero-downtime", "sarif", "ci"],
   "bin": { "sql-migration-lock-lint": "./dist/main.js", "lock-lint": "./dist/main.js" },
   "files": ["dist"],
   "engines": { "node": ">=20" },

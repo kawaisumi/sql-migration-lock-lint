@@ -14,5 +14,6 @@
     "resolveJsonModule": true,
     "paths": { "sql-migration-lock-lint-core": ["./packages/core/src/index.ts"] }
   },
-  "include": ["packages/*/src", "packages/*/test"]
+  "include": ["packages/*/src", "packages/*/test"],
+  "exclude": ["packages/core/test/projects"]
 }

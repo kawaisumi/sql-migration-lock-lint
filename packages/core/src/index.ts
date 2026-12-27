@@ -22,6 +22,7 @@ export type {
   LintResult,
   LockImpact,
   RuleSetting,
+  Runner,
   SafeRewriteGuide,
   Severity,
   Verdict,

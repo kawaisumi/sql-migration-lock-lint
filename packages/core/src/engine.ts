@@ -170,14 +170,19 @@ export function lint(source: string, options: LintOptions): LintResult {
   }
 
   const memos = new Map<string, Map<string, unknown>>();
-  const mayBeWrapped = dialect === 'postgres' && mode === 'migration' && !comments.some((c) => OPTS_OUT.test(c.text));
+  // What the tool does counts only where nobody has set it. Such a tool does not know the comments of the others.
+  const runner = dialect === 'postgres' && mode === 'migration' && options.singleTransaction === undefined ? options.runner : undefined;
+  // PostgreSQL runs a query of several statements as one transaction, and starts a new one after a COMMIT in it.
+  const implicit = runner === 'prisma' && statements.length > 1;
+  const singleTransaction = runner === undefined ? options.singleTransaction : runner !== 'prisma' || implicit;
+  const mayBeWrapped = dialect === 'postgres' && mode === 'migration' && (runner !== undefined || !comments.some((c) => OPTS_OUT.test(c.text)));
   /** A foreign key passes changes on, so an UPDATE or DELETE can reach other tables. */
   let cascades = false;
-  let assumedTransaction = mayBeWrapped && options.singleTransaction === true;
+  let assumedTransaction = mayBeWrapped && singleTransaction === true;
   // CONCURRENTLY fails in a transaction, so a file with it is not wrapped in one.
   // A comment that contradicts the setting does not hide what it is about.
   const optedOut = !mayBeWrapped && dialect === 'postgres' && mode === 'migration' && options.singleTransaction === true;
-  let maybeTransaction = (optedOut || (mayBeWrapped && options.singleTransaction === undefined)) && !/\bconcurrently\b/i.test(sql);
+  let maybeTransaction = (optedOut || (mayBeWrapped && singleTransaction === undefined)) && !/\bconcurrently\b/i.test(sql);
   let inTransaction = assumedTransaction;
   let heldLocks: HeldLock[] = [];
   let untilCommit: string[] = [];
@@ -257,6 +262,7 @@ export function lint(source: string, options: LintOptions): LintResult {
         isNewIndex: (n) => newIndexes.has(n),
         inTransaction,
         assumedTransaction,
+        runner,
         maybeTransaction,
         optedOut,
         heldLocks,
@@ -360,9 +366,9 @@ export function lint(source: string, options: LintOptions): LintResult {
         maybeTransaction = false;
       } else if (s.effect === 'end') {
         dropCommitted();
-        inTransaction = false;
+        inTransaction = implicit;
         openedBy = undefined;
-        assumedTransaction = false;
+        assumedTransaction = implicit;
         maybeTransaction = false;
         heldLocks = [];
         if (s.rollback) undo(beforeTransaction);

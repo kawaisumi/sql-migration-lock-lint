@@ -1,5 +1,5 @@
 import type { ColumnType, DdlOp, MysqlDdlClass } from './types.js';
-import type { SchemaHistory, TableInfo } from './history.js';
+import { MAX_COLUMNS, moveColumn, type SchemaHistory, type TableInfo } from './history.js';
 import { atLeast, type Version } from './version.js';
 
 /*
@@ -49,19 +49,25 @@ export function classifyMysqlOps(ops: DdlOp[], table: string, v: Version, histor
   const virtual = ops.some(
     (op) =>
       (op.op === 'add_column' && op.type?.generated === 'VIRTUAL') ||
-      (op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated === 'VIRTUAL'),
+      isVirtualDrop(op, info),
   );
   // A functional index is a hidden virtual column. From 8.4.9 and 9.7 on, one that stays as it is no longer matters.
   const relaxed = atLeast(v, 9, 7) || (v[0] === 8 && atLeast(v, 8, 4, 9));
   const functional =
     (info?.indexes.some((i) => i.functional && (!relaxed || dropped.has(i.name?.toLowerCase() ?? ''))) ?? false) || ops.some((op) => op.op === 'mysql_other' && op.index?.functional);
+  // The same holds when a virtual column that stays gets other columns in front of it.
+  const shifts = !relaxed && shiftsVirtualColumn(ops, info);
+  const dropsVirtual = ops.some((op) => isVirtualDrop(op, info));
   const moves = ops.map((op, i) => movesRows(op, classes[i]!, info));
   return classes.map((cls, i) => {
     const op = ops[i]!;
     let out: MysqlDdlClass = cls;
     if (moves[i] && cls === 'instant' && inplace) out = 'online-rebuild';
     // Neither can be combined with a rebuild that adds or drops a stored column.
-    if ((virtual || functional) && moves[i] && out === 'online-rebuild') return 'copy';
+    if ((virtual || functional || shifts) && moves[i] && out === 'online-rebuild') return 'copy';
+    if (shifts && op.op === 'change_type' && op.position && out === 'online-rebuild') return 'copy';
+    // Not even INSTANT takes these two together.
+    if (dropsVirtual && op.op === 'add_column' && op.type?.generated !== 'VIRTUAL') return 'copy';
     if (op.op === 'mysql_other' && op.index?.columns.some((c) => added.has(c)) && out === 'online') return 'shared';
     // InnoDB cannot rebuild a table with a FULLTEXT index in place, and not add columns to it instantly.
     if (fulltext) {
@@ -70,6 +76,26 @@ export function classifyMysqlOps(ops: DdlOp[], table: string, v: Version, histor
     }
     return out;
   });
+}
+
+const isVirtualDrop = (op: DdlOp, info: TableInfo | undefined): boolean =>
+  op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated === 'VIRTUAL';
+
+/** True when a virtual column that stays has another place among the columns afterwards. */
+function shiftsVirtualColumn(ops: DdlOp[], info: TableInfo | undefined): boolean {
+  const columns = info?.columns;
+  if (!columns) return false;
+  // InnoDB has at most 1017 columns, so more is no real table, and not worth the time.
+  if (columns.size + ops.length > 4 * MAX_COLUMNS) return true;
+  const before = [...columns.keys()];
+  let after = before;
+  for (const op of ops) {
+    if (op.op === 'add_column') after = moveColumn(after, op.column.toLowerCase(), op);
+    else if (op.op === 'drop_column') after = after.filter((c) => c !== op.column.toLowerCase());
+    else if (op.op === 'change_type' && op.position) after = moveColumn(after, op.column.toLowerCase(), op);
+  }
+  // The server compares the place of the virtual column only, not which columns are in front of it.
+  return before.some((c, i) => columns.get(c)!.generated === 'VIRTUAL' && after.includes(c) && after.indexOf(c) !== i);
 }
 
 /** ADD or DROP of a column that is stored in the row. */
@@ -91,7 +117,7 @@ export function classifyMysqlOp(op: DdlOp, v: Version, history: SchemaHistory): 
       }
       return instantFrom(op.position ? 29 : 12);
     case 'drop_column': {
-      if (history.columnType(op.table, op.column)?.generated === 'VIRTUAL') return atLeast(v, 8, 0, 12) ? 'instant' : 'online';
+      if (history.columnType(op.table, op.column)?.generated === 'VIRTUAL') return atLeast(v, 8, 0, 12) && history.indexesOn(op.table, op.column).length === 0 ? 'instant' : 'online';
       const functional = history.table(op.table)?.indexes.some((i) => i.functional);
       if (functional && !atLeast(v, 8, 0, 29)) return 'copy';
       return history.indexesOn(op.table, op.column).length > 0 ? 'online-rebuild' : instantFrom(29);

@@ -5,14 +5,17 @@ import {
   resolveVersion,
   validatePlaceholders,
   ruleCatalog,
+  type Dialect,
   type LintMode,
+  type LintOptions,
   type Severity,
 } from 'sql-migration-lock-lint-core';
-import { EngineHost, LintFailure } from 'sql-migration-lock-lint-core/node';
+import { EngineHost, finishResult, LintFailure, parseDialect, parseFailOn, type Config, type LoadedMigration } from 'sql-migration-lock-lint-core/node';
 import pkg from '../package.json' with { type: 'json' };
-import { loadConfig, parseDialect, parseFailOn } from './config.js';
+import { loadConfig } from './config.js';
 import { collectFiles, decode, displayPath, earlierFiles, readSqlFile, UsageError } from './files.js';
 import { format, type FileResult, type Format } from './format.js';
+import { readProject } from './project.js';
 
 /** 0: nothing at or above --fail-on, 1: findings, 2: the check itself did not run. */
 const EXIT = { ok: 0, findings: 1, usage: 2 } as const;
@@ -28,7 +31,6 @@ interface LintFlags {
   failOn?: string;
   format: string;
   config?: string;
-  history?: string;
   color: boolean;
   singleTransaction?: boolean;
   placeholder: string[];
@@ -45,61 +47,118 @@ async function readStdin(): Promise<string> {
   return decode(Buffer.concat(chunks), 'stdin');
 }
 
-async function runLint(targets: string[], flags: LintFlags): Promise<number> {
-  const config = loadConfig(flags.config);
+interface Settings {
+  dialect: Dialect | undefined;
+  failOn: Severity | 'never';
+  version: string | undefined;
+  options: Omit<LintOptions, 'dialect' | 'history'>;
+}
+
+function settingsOf(flags: LintFlags, config: Config): Settings {
   const dialectInput = flags.dialect ?? config.dialect;
-  if (dialectInput === undefined) throw new UsageError('Choose a database with --dialect mysql or --dialect postgres.');
-  const dialect = parseDialect(dialectInput);
+  const dialect = dialectInput === undefined ? undefined : parseDialect(dialectInput);
   const failOn = parseFailOn(flags.failOn ?? config.failOn ?? 'error');
   if (!['text', 'json', 'sarif'].includes(flags.format)) throw new UsageError('Unknown format. Use text, json or sarif.');
   if (!['migration', 'query'].includes(flags.mode)) throw new UsageError('Unknown mode. Use migration or query.');
   const version = flags.version ?? config.version;
+  const singleTransaction = flags.singleTransaction ?? config.singleTransaction;
+  return {
+    dialect,
+    failOn,
+    version,
+    options: {
+      mode: flags.mode as LintMode,
+      placeholders: { ...config.placeholders, ...parsePlaceholders(flags.placeholder) },
+      ...(singleTransaction !== undefined ? { singleTransaction } : {}),
+      ...(version !== undefined ? { version } : {}),
+      ...(config.rules ? { rules: config.rules } : {}),
+    },
+  };
+}
+
+function checkVersion(dialect: Dialect, version: string | undefined): void {
   try {
     resolveVersion(dialect, version);
   } catch (e) {
     throw new UsageError((e as Error).message);
   }
+}
 
-  const singleTransaction = flags.singleTransaction ?? config.singleTransaction;
-  const placeholders = { ...config.placeholders, ...parsePlaceholders(flags.placeholder) };
+/** Checks one history. Returns a result for each file that is not only context. */
+async function lintHistory(engine: EngineHost, files: LoadedMigration[], options: Omit<LintOptions, 'history'>): Promise<FileResult[]> {
+  try {
+    const linted = await engine.lint({ files: files.map(({ lines: _l, problems: _p, ...f }) => f), options });
+    const reported = files.filter((f) => !f.historyOnly);
+    return linted.map((result, i) => ({ file: reported[i]!.name, ...finishResult(result, reported[i]!) }));
+  } catch (e) {
+    if (!(e instanceof LintFailure)) throw e;
+    throw new UsageError(`${files[e.fileIndex ?? 0]?.name ?? 'The input'}: ${e.message}`);
+  }
+}
+
+async function withEngine<T>(run: (engine: EngineHost) => Promise<T>): Promise<T> {
+  const engine = new EngineHost(new URL('./worker.js', import.meta.url), LIMITS);
+  try {
+    return await run(engine);
+  } finally {
+    await engine.close();
+  }
+}
+
+async function report(results: FileResult[], flags: LintFlags, failOn: Settings['failOn']): Promise<number> {
+  await write(format(results, flags.format as Format, flags.color && useColor()));
+  const failed = results.some((r) => r.diagnostics.some((d) => RANK[d.severity] >= RANK[failOn]));
+  return failed ? EXIT.findings : EXIT.ok;
+}
+
+async function runLint(targets: string[], flags: LintFlags & { history?: string }): Promise<number> {
+  const { dialect, failOn, version, options } = settingsOf(flags, loadConfig(flags.config));
+  if (dialect === undefined) throw new UsageError('Choose a database with --dialect mysql or --dialect postgres.');
+  checkVersion(dialect, version);
 
   const stdin = targets.length === 0 || (targets.length === 1 && targets[0] === '-');
   if (stdin && process.stdin.isTTY) throw new UsageError('Pass a file or directory, or pipe SQL into the command.');
   const { files, links } = stdin ? { files: ['stdin.sql'], links: [] } : collectFiles(targets);
   const earlier = flags.history === undefined ? [] : earlierFiles(flags.history, files);
+  const read = (path: string): LoadedMigration => ({ name: displayPath(path), sql: readSqlFile(path), problems: [] });
   const sources = [
-    ...earlier.map((path) => ({ name: displayPath(path), sql: readSqlFile(path), historyOnly: true })),
-    ...(stdin ? [{ name: 'stdin.sql', sql: await readStdin() }] : files.map((path) => ({ name: displayPath(path), sql: readSqlFile(path) }))),
+    ...earlier.map((path) => ({ ...read(path), historyOnly: true })),
+    ...(stdin ? [{ name: 'stdin.sql', sql: await readStdin(), problems: [] }] : files.map(read)),
   ];
-
-  const engine = new EngineHost(new URL('./worker.js', import.meta.url), LIMITS);
-  const results: FileResult[] = [];
-  try {
-    const options = {
-      dialect,
-      mode: flags.mode as LintMode,
-      placeholders,
-      ...(singleTransaction !== undefined ? { singleTransaction } : {}),
-      ...(version !== undefined ? { version } : {}),
-      ...(config.rules ? { rules: config.rules } : {}),
-    };
-    const linted = await engine.lint({ files: sources, options });
-    linted.forEach((result, i) => results.push({ file: sources[earlier.length + i]!.name, ...result }));
-  } catch (e) {
-    if (!(e instanceof LintFailure)) throw e;
-    throw new UsageError(`${sources[e.fileIndex ?? 0]?.name ?? 'The input'}: ${e.message}`);
-  } finally {
-    await engine.close();
-  }
+  const results = await withEngine((engine) => lintHistory(engine, sources, { ...options, dialect }));
   for (const link of links) {
     const diagnostics = [notChecked('Symbolic links are not followed.')];
     const { version: text } = results[0] ?? { version: version ?? '' };
     results.push({ file: displayPath(link), dialect, version: text, statements: 0, verdict: 'unsafe', diagnostics, ignored: [] });
   }
+  return report(results, flags, failOn);
+}
 
-  await write(format(results, flags.format as Format, flags.color && useColor()));
-  const failed = results.some((r) => r.diagnostics.some((d) => RANK[d.severity] >= RANK[failOn]));
-  return failed ? EXIT.findings : EXIT.ok;
+interface CheckFlags extends LintFlags {
+  only?: string;
+  last?: string;
+}
+
+async function runCheck(directory: string, flags: CheckFlags): Promise<number> {
+  const { dialect: wanted, failOn, version, options } = settingsOf(flags, loadConfig(flags.config, directory));
+  if (wanted !== undefined) checkVersion(wanted, version);
+  if (flags.only !== undefined && flags.last !== undefined) throw new UsageError('Use either --only or --last.');
+  if (flags.last !== undefined && !/^[1-9]\d{0,5}$/.test(flags.last)) throw new UsageError('--last needs a number of migrations, for example --last 1.');
+  if (flags.only === '-' && process.stdin.isTTY) throw new UsageError('Pipe the list of changed files into the command.');
+  const only = flags.only === undefined ? undefined : flags.only === '-' ? await readStdin() : readSqlFile(flags.only);
+  const { dialect, sets, notes } = readProject(directory, wanted, {
+    ...(only !== undefined ? { only } : {}),
+    ...(flags.last !== undefined ? { last: Number(flags.last) } : {}),
+  });
+  checkVersion(dialect, version);
+  for (const note of notes) process.stderr.write(`${note}\n`);
+  if (sets.length === 0) process.stderr.write('The list for --only names no migration, so there is nothing to check.\n');
+  const results = await withEngine(async (engine) => {
+    const all: FileResult[] = [];
+    for (const { set, files } of sets) all.push(...(await lintHistory(engine, files, { ...options, dialect, runner: set.runner })));
+    return all;
+  });
+  return report(results, flags, failOn);
 }
 
 function parsePlaceholders(flags: string[]): Record<string, string> {
@@ -153,30 +212,45 @@ function explain(id: string, flags: { dialect?: string }): string {
 
 async function main(argv: string[]): Promise<number> {
   let exit: number = EXIT.ok;
+  if (argv.length === 3 && argv[2] === '--tool-version') {
+    await write(`${pkg.version}\n`);
+    return exit;
+  }
   const program = new Command('lock-lint')
     .description('Finds SQL migrations that lock or rewrite tables in MySQL 8 and PostgreSQL.')
+    .option('--tool-version', 'print the version of this tool')
     .exitOverride();
-  program.option('--tool-version', 'print the version of this tool').action(async (flags: { toolVersion?: boolean }) => {
-    if (flags.toolVersion) await write(`${pkg.version}\n`);
-    else program.help();
+  const withLintOptions = (command: Command): Command =>
+    command
+      .option('--version <version>', 'version of the database server, for example 8.0.28 or 15')
+      .option('--mode <mode>', 'migration, or query to skip rules about how a migration runs', 'migration')
+      .option('--fail-on <severity>', 'exit with 1 at this severity: error, warning, info or never (default: error)')
+      .option('-f, --format <format>', 'text, json or sarif', 'text')
+      .option('-c, --config <path>', 'configuration file (default: nearest .locklintrc.json)')
+      .option('--single-transaction', 'the migration tool runs each file in one transaction (PostgreSQL)')
+      .option('--placeholder <name=value>', 'value for ${name} in the SQL, can be repeated', (value, all: string[]) => [...all, value], [] as string[])
+      .option('--no-color', 'plain text output');
+  withLintOptions(
+    program
+      .command('check', { isDefault: true })
+      .description('find and check the migrations of Prisma and Drizzle in a project')
+      .argument('[directory]', 'where to search', '.')
+      .option('-d, --dialect <name>', 'mysql or postgres (default: what the migrations say)')
+      .option('--only <file>', 'report only the migrations in this list of changed files, "-" for stdin (output of git diff --name-only)')
+      .option('--last <n>', 'report only the newest n migrations'),
+  ).action(async (directory: string, flags: CheckFlags) => {
+    exit = await runCheck(directory, flags);
   });
-  program
-    .command('lint')
-    .description('check files, directories or stdin')
-    .argument('[paths...]', 'SQL files or directories, "-" or nothing for stdin')
-    .option('-d, --dialect <name>', 'mysql or postgres')
-    .option('--version <version>', 'version of the database server, for example 8.0.28 or 15')
-    .option('--mode <mode>', 'migration, or query to skip rules about how a migration runs', 'migration')
-    .option('--fail-on <severity>', 'exit with 1 at this severity: error, warning, info or never (default: error)')
-    .option('-f, --format <format>', 'text, json or sarif', 'text')
-    .option('-c, --config <path>', 'configuration file (default: nearest .locklintrc.json)')
-    .option('--history <dir>', 'migration directory whose earlier files are read first, but not reported')
-    .option('--single-transaction', 'the migration tool runs each file in one transaction (PostgreSQL)')
-    .option('--placeholder <name=value>', 'value for ${name} in the SQL, can be repeated', (value, all: string[]) => [...all, value], [] as string[])
-    .option('--no-color', 'plain text output')
-    .action(async (paths: string[], flags: LintFlags) => {
-      exit = await runLint(paths, flags);
-    });
+  withLintOptions(
+    program
+      .command('lint')
+      .description('check files, directories or stdin')
+      .argument('[paths...]', 'SQL files or directories, "-" or nothing for stdin')
+      .option('-d, --dialect <name>', 'mysql or postgres')
+      .option('--history <dir>', 'migration directory whose earlier files are read first, but not reported'),
+  ).action(async (paths: string[], flags: LintFlags & { history?: string }) => {
+    exit = await runLint(paths, flags);
+  });
   program
     .command('rules')
     .description('list all rules')
@@ -206,7 +280,7 @@ try {
   if (e instanceof CommanderError) process.exitCode = e.exitCode === 0 ? EXIT.ok : EXIT.usage;
   else {
     // Internal errors are shown without details, because those can quote the input.
-    const message = e instanceof UsageError ? e.message : 'Internal error. The SQL was not checked.';
+    const message = e instanceof UsageError || e instanceof LintFailure ? e.message : 'Internal error. The SQL was not checked.';
     process.stderr.write(`lock-lint: ${message}\n`);
     process.exitCode = EXIT.usage;
   }

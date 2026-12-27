@@ -1,0 +1,23 @@
+datasource db {
+ provider = "mysql"
+ url = env("DATABASE_URL")
+}
+enum Role { 
+ USER
+ ADMIN 
+}
+model User { 
+ id BigInt @id @default(autoincrement())
+ email String @unique
+ name String @default("x")
+ role Role @default(USER)
+ posts Post[]
+}
+model Post {
+ id Int @id @default(autoincrement())
+ title String @db.VarChar(100)
+ authorId BigInt
+ createdAt DateTime @default(now())
+ author User @relation(fields: [authorId], references: [id], onDelete: Cascade)
+ @@index([authorId])
+}

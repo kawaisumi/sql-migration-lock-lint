@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -265,3 +265,84 @@ describe('EngineHost', () => {
     await host.close();
   });
 });
+
+describe('configuration and generated migrations', () => {
+  const PROJECTS = fileURLToPath(new URL('../../core/test/projects', import.meta.url));
+  let project: string;
+  let c: Client;
+  const text = (r: any): string => r.content[0].text;
+  beforeAll(async () => {
+    project = mkdtempSync(join(tmpdir(), 'lock-lint-mcp-orm-'));
+    cpSync(join(PROJECTS, 'prisma-6-mysql'), project, { recursive: true });
+    c = new Client(project);
+    await c.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+    c.notify('notifications/initialized');
+  });
+  afterAll(() => void c.process.kill());
+  const config = (value: unknown): void => writeFileSync(join(project, '.locklintrc.json'), typeof value === 'string' ? value : JSON.stringify(value));
+
+  it('finds the migrations and their database without any argument', async () => {
+    const { structuredContent: all } = await c.call('lint_migration_file', {});
+    expect(all).toMatchObject({ verdict: 'unsafe', dialect: 'mysql', filesChecked: 2, migrations: [{ tool: 'Prisma', directory: 'prisma/migrations' }] });
+    expect(all.config).toBeUndefined();
+    const { structuredContent: last } = await c.call('lint_migration_file', { last: 1 });
+    expect(last.filesChecked).toBe(1);
+    expect(last.diagnostics[0].file).toBe('prisma/migrations/20261228000000_change/migration.sql');
+    expect((await c.call('lint_sql', { sql: 'SELECT 1;' })).structuredContent.dialect).toBe('mysql');
+    expect(text(await c.call('lint_migration_file', { dialect: 'postgres' }))).toContain('is for mysql, not for postgres');
+  });
+
+  it('a path inside the generated migrations gets the older ones as context', async () => {
+    for (const path of ['prisma/migrations/20261228000000_change/migration.sql', 'prisma/migrations/20261228000000_change']) {
+      const { structuredContent: r } = await c.call('lint_migration_file', { path, version: '8.0.36' });
+      expect(r.filesChecked, path).toBe(1);
+      // Known from the first migration only.
+      expect(r.diagnostics.some((d: any) => d.message.includes('Changing the definition of "Post"."title" to VARCHAR(100) copies')), path).toBe(true);
+    }
+  });
+
+  it('reads .locklintrc.json, and an argument wins over it', async () => {
+    const sql = 'ALTER TABLE users ADD COLUMN a INT AFTER b, ALGORITHM=INSTANT;';
+    config({ dialect: 'mysql', version: '8.0.28', rules: { 'sql/limit-without-order-by': 'off' }, placeholders: { t: 'users' } });
+    const { structuredContent: r } = await c.call('lint_sql', { sql });
+    expect(r).toMatchObject({ version: '8.0.28', verdict: 'unsafe', config: { file: '.locklintrc.json', rulesOff: ['sql/limit-without-order-by'] } });
+    expect((await c.call('lint_sql', { sql, version: '8.0.36' })).structuredContent.verdict).toBe('safe');
+    expect((await c.call('lint_sql', { sql: 'SELECT 1 FROM ${t} LIMIT 5;' })).structuredContent.verdict).toBe('safe');
+    expect((await c.call('lint_migration_file', { last: 1 })).structuredContent.version).toBe('8.0.28');
+    // The version belongs to MySQL.
+    expect((await c.call('lint_sql', { sql: 'SELECT 1;', dialect: 'postgres' })).structuredContent.version).toMatch(/^14/);
+  });
+
+  it('CLI and MCP agree about singleTransaction', async () => {
+    config({ dialect: 'postgres', version: '16', singleTransaction: true });
+    const sql = "SET lock_timeout = '5s'; ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID; ALTER TABLE t VALIDATE CONSTRAINT c;";
+    expect((await c.call('lint_sql', { sql })).structuredContent.verdict).toBe('unsafe');
+    expect((await c.call('lint_sql', { sql, singleTransaction: false })).structuredContent.verdict).toBe('safe');
+  });
+
+  it('a broken configuration is an error and is not quoted', async () => {
+    for (const broken of ['TOKEN=hunter2', { rulez: 'hunter2' }, { dialect: 'hunter2' }, { rules: { 'sql/data-loss': 'hunter2' } }, { version: 5 }]) {
+      config(broken);
+      for (const [tool, args] of [['lint_sql', { sql: 'SELECT 1;' }], ['lint_migration_file', {}]] as const) {
+        const r = await c.call(tool, args);
+        expect(r.isError, JSON.stringify(broken)).toBe(true);
+        expect(text(r)).toContain('.locklintrc.json');
+      }
+    }
+    rmSync(join(project, '.locklintrc.json'));
+    symlinkSync('/etc/passwd', join(project, '.locklintrc.json'));
+    expect((await c.call('lint_sql', { sql: 'SELECT 1;' })).isError).toBe(true);
+    rmSync(join(project, '.locklintrc.json'));
+  });
+
+  it('ops.json outside of a Prisma 8 project, or outside of the root, cannot be read', async () => {
+    writeFileSync(join(project, 'ops.json'), '["hunter2"]');
+    for (const path of ['ops.json', '../ops.json', 'prisma/schema.prisma']) {
+      const r = await c.call('lint_migration_file', { path, dialect: 'mysql' });
+      expect(r.isError, path).toBe(true);
+      expect(text(r)).toBe('Only .sql files and directories inside the project can be read.');
+    }
+    expect(c.raw.join('')).not.toContain('hunter2');
+  });
+});
+

@@ -642,7 +642,7 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
   }
   walk(root, (n) => {
     const written = n.InsertStmt ?? n.UpdateStmt ?? n.DeleteStmt ?? n.MergeStmt ?? (isNode(n.CopyStmt) && n.CopyStmt.is_from ? n.CopyStmt : undefined);
-    if (isNode(written) && /^((pg_catalog|information_schema)\.|(.*\.)?pg_(?!temp\.))/.test(relName(written.relation)) && !UPDATES_SETTINGS.test(relName(written.relation)) && !seen.has('catalog')) {
+    if (isNode(written) && CATALOG.test(relName(written.relation)) && !UPDATES_SETTINGS.test(relName(written.relation)) && !seen.has('catalog')) {
       seen.add('catalog');
       stmt.unchecked.push({ offset: ctx.base, what: 'A change of the system catalog' });
     }
@@ -673,6 +673,7 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
   });
 }
 
+const CATALOG = /^((pg_catalog|information_schema)\.|(.*\.)?pg_(?!temp\.))/;
 const UPDATES_SETTINGS = /^(?:pg_catalog\.)?pg_settings$/;
 const TRIGGER_FUNCTIONS = /^(suppress_redundant_updates_trigger|tsvector_update_trigger|tsvector_update_trigger_column)$/;
 
@@ -991,7 +992,8 @@ function collectFacts(root: AstNode, ctx: Ctx): void {
 
 function collectSelect(n: AstNode, ctx: Ctx, isExistsBody: boolean): void {
   if (!('op' in n)) return;
-  collectPredicates(n.whereClause, ctx);
+  // The system catalog is small, and nobody can add an index to it.
+  if (!readsOnlyCatalog(n.fromClause)) collectPredicates(n.whereClause, ctx);
   if (!n.limitCount && !n.limitOffset) return;
   // LIMIT ALL and LIMIT NULL
   if (!n.limitOffset && isNode(n.limitCount) && isNode(n.limitCount.A_Const) && n.limitCount.A_Const.isnull) return;
@@ -1007,6 +1009,15 @@ function collectSelect(n: AstNode, ctx: Ctx, isExistsBody: boolean): void {
     ...(limit !== undefined ? { limit } : {}),
     ...(rowOffset !== undefined ? { rowOffset } : {}),
   });
+}
+
+function readsOnlyCatalog(from: unknown): boolean {
+  const names: string[] = [];
+  walk(from, (n) => {
+    if (isNode(n.RangeVar)) names.push(relName(n.RangeVar));
+    else if (isNode(n.RangeSubselect) || isNode(n.RangeFunction)) names.push('');
+  });
+  return names.length > 0 && names.every((name) => CATALOG.test(name));
 }
 
 function numeric(node: unknown): number | undefined {

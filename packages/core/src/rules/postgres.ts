@@ -1,4 +1,4 @@
-import type { ColumnType, DdlOp, LockImpact, SafeRewriteGuide, SourceRange, Statement } from '../types.js';
+import type { ColumnType, DdlOp, LockImpact, SafeRewriteGuide, SourceRange, Statement, Runner } from '../types.js';
 import { article, displayName, HIDDEN_STATEMENT, quoteName, RUN_SQL, renderTokens, renderType, tokensIn } from '../sql-text.js';
 import type { Finding, Rule, RuleContext } from './types.js';
 
@@ -70,7 +70,9 @@ export const requireConcurrentIndex: Rule = {
     },
   },
   check(stmt, ctx) {
-    const transactionNote = ctx.inTransaction
+    const transactionNote = ctx.runner
+      ? RUNNER_NOTES[ctx.runner]
+      : ctx.inTransaction
       ? 'Move it out of the BEGIN ... COMMIT block, because CONCURRENTLY fails inside a transaction.'
       : 'Run it outside a transaction. Most migration tools need a per-file switch for that.';
     const findings: Finding[] = [];
@@ -83,8 +85,8 @@ export const requireConcurrentIndex: Rule = {
         reason: `The statement stands in ${where}. PostgreSQL refuses it there with error 25001.`,
         lockImpact: FAILS,
         safeRewriteGuide: {
-          summary: 'Move the statement out of the transaction, into its own migration file.',
-          steps: [
+          summary: ctx.runner && ctx.runner !== 'prisma' ? 'Run the statement by hand, outside of the migration.' : 'Move the statement out of the transaction, into its own migration file.',
+          steps: ctx.runner ? [...(n.insideBlock ? ['Write it as a plain statement outside of DO.'] : []), RUNNER_NOTES[ctx.runner]] : [
             n.insideBlock ? 'Write it as a plain statement outside of DO.' : ctx.assumedTransaction ? 'Move it into a file of its own.' : 'Remove BEGIN and COMMIT around it, or move it to a file without them.',
             'Turn off the transaction that the migration tool opens for this file. If the tool has no comment for that, add: -- lock-lint-no-transaction',
           ],
@@ -93,6 +95,21 @@ export const requireConcurrentIndex: Rule = {
     }
     return [...findings, ...stmt.ops.flatMap((op) => blockingIndex(op, stmt, ctx, transactionNote))];
   },
+};
+
+/** How to run a statement with CONCURRENTLY, which fails in a transaction. */
+const RUNNER_NOTES: Record<Runner, string> = {
+  prisma:
+    'Put it alone in a migration of its own, without any other statement, not even SET. Prisma sends a file as one query, and PostgreSQL runs several statements in it as one transaction, where CONCURRENTLY fails.',
+  'prisma-8':
+    'Prisma 8 runs every migration in a transaction, where CONCURRENTLY always fails. Run it by hand before you deploy, with the same names. Prisma then skips this step, because its check after the step already holds. The linter cannot see that this was done: a person has to confirm it.',
+  drizzle:
+    'Drizzle runs every migration in a transaction, where CONCURRENTLY always fails. Run it by hand before you deploy, and write the statement with IF NOT EXISTS (or IF EXISTS) in the migration, so that it does nothing there. The linter cannot see that this was done: a person has to confirm it.',
+};
+const RUNNER_REASONS: Record<Runner, string> = {
+  prisma: 'Prisma sends the file as one query',
+  'prisma-8': 'Prisma 8 opens it',
+  drizzle: 'Drizzle opens it',
 };
 
 function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transactionNote: string): Finding[] {
@@ -115,7 +132,7 @@ function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transaction
           summary: 'SHARE lock: reads continue, INSERT / UPDATE / DELETE wait for the whole index build.',
         },
         safeRewriteGuide: {
-          summary: 'Build the index with CONCURRENTLY, in its own migration file.',
+          summary: `Build the index with CONCURRENTLY, ${ctx.runner && ctx.runner !== 'prisma' ? 'by hand and before you deploy the migration' : 'in its own migration file'}.`,
           steps: [rest ? RUN_SQL : `Write CREATE INDEX CONCURRENTLY instead of CREATE INDEX in ${HIDDEN_STATEMENT}.`, transactionNote, retry],
           ...(rest ? { sql: `${head} CONCURRENTLY ${rest};` } : {}),
         },
@@ -744,7 +761,7 @@ export const longLockInTransaction: Rule = {
           message: maybe ? `If the migration tool runs this file in one transaction: ${message}` : message,
           reason: maybe
             ? `PostgreSQL keeps ${article(worst.lock)} lock until COMMIT. ${ctx.optedOut ? 'singleTransaction is set, but a comment in the file says that it runs without a transaction.' : 'Most migration tools open a transaction for each file. Set singleTransaction to true or false to get a definite answer.'}`
-            : `All of it is one transaction${ctx.assumedTransaction && own.length === 0 ? ' (singleTransaction is set)' : ''}, and PostgreSQL keeps ${article(worst.lock)} lock until COMMIT.`,
+            : `All of it is one transaction${ctx.assumedTransaction && own.length === 0 ? ` (${ctx.runner ? RUNNER_REASONS[ctx.runner] : 'singleTransaction is set'})` : ''}, and PostgreSQL keeps ${article(worst.lock)} lock until COMMIT.`,
           lockImpact: {
             level,
             blocksReads: exclusive,
@@ -755,7 +772,9 @@ export const longLockInTransaction: Rule = {
           safeRewriteGuide: {
             summary: 'Commit after the change that takes the lock, and run the slow part in a transaction of its own.',
             steps: [
-              ctx.assumedTransaction || maybe ? `Move ${s.what} into the next migration file.` : `Put COMMIT before ${s.what}, or move it into the next migration file.`,
+              ctx.runner === 'drizzle' && ctx.assumedTransaction
+                ? `Move ${s.what} into the next migration, and deploy that one separately. Drizzle runs all migrations that are pending in one transaction.`
+                : ctx.assumedTransaction || maybe ? `Move ${s.what} into the next migration file.` : `Put COMMIT before ${s.what}, or move it into the next migration file.`,
               ...(s.what === 'VALIDATE CONSTRAINT' ? [] : ['Process large tables in primary-key ranges, and commit after each one.']),
             ],
           },

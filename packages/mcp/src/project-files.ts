@@ -1,6 +1,22 @@
-import { constants, realpathSync, statSync } from 'node:fs';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { LintFailure, readSqlText, walkSqlFiles } from 'sql-migration-lock-lint-core/node';
+import { constants, lstatSync, realpathSync, statSync } from 'node:fs';
+import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { Dialect } from 'sql-migration-lock-lint-core';
+import {
+  chooseSets,
+  CONFIG_NAME,
+  findMigrations,
+  LintFailure,
+  loadMigrations,
+  MAX_CONFIG_BYTES,
+  parseConfig,
+  readSqlText,
+  selectMigrations,
+  walkSqlFiles,
+  type Config,
+  type LoadedMigration,
+  type MigrationSet,
+  type ProjectScan,
+} from 'sql-migration-lock-lint-core/node';
 
 export const MAX_FILE_BYTES = 2_000_000;
 const MAX_TOTAL_BYTES = 10_000_000;
@@ -19,6 +35,13 @@ export interface ProjectSql {
   links: string[];
 }
 
+export interface GeneratedMigrations {
+  dialect: Dialect;
+  sets: { set: MigrationSet; directory: string; files: LoadedMigration[] }[];
+  /** What was found but not checked. */
+  skipped: string[];
+}
+
 /**
  * Reads .sql files inside the project root. The path comes from a model and
  * may be steered by text the model has read, so nothing outside the root is
@@ -30,6 +53,73 @@ export class Project {
 
   constructor(root: string) {
     this.base = realpathSync(root);
+  }
+
+  /** .locklintrc.json next to the project. Only this one: a path from a model must not choose the rules. */
+  config(): Config | undefined {
+    const path = join(this.base, CONFIG_NAME);
+    try {
+      lstatSync(path);
+    } catch {
+      return undefined;
+    }
+    let text: string;
+    try {
+      text = readSqlText(path, MAX_CONFIG_BYTES, constants.O_NOFOLLOW ?? 0);
+    } catch (e) {
+      throw e instanceof LintFailure ? new LintFailure(`Cannot read ${CONFIG_NAME}. ${e.message}`) : e;
+    }
+    return parseConfig(text, CONFIG_NAME);
+  }
+
+  /** The database that the generated migrations are for, if all of them agree. */
+  detectDialect(): Dialect | undefined {
+    const dialects = new Set(this.scan()?.sets.flatMap((s) => (s.dialect ? [s.dialect] : [])));
+    return dialects.size === 1 ? [...dialects][0] : undefined;
+  }
+
+  /** The migrations of Prisma and Drizzle in the project, or those of them that path covers. Undefined when it covers none. */
+  readGenerated(path: string | undefined, wanted: Dialect | undefined, last: number | undefined): GeneratedMigrations | undefined {
+    let scan: ProjectScan;
+    let paths: Set<string> | undefined;
+    if (path === undefined) scan = findMigrations(this.base);
+    else {
+      const real = this.locate(path, true);
+      const covers = (file: string): boolean => file === real || file.startsWith(`${real}${sep}`);
+      const project = this.scan();
+      const sets = project?.sets.filter((s) => s.files.some((f) => covers(f.path))) ?? [];
+      if (sets.length > 0) {
+        scan = { sets, traces: new Set() };
+        paths = new Set(sets.flatMap((s) => s.files.map((f) => f.path).filter(covers)));
+        // All of it was asked for, so that last can choose.
+        if (sets.every((s) => s.files.every((f) => covers(f.path)))) paths = undefined;
+      } else {
+        // The search leaves some directories out, but not when one is asked for.
+        if (!statSync(real).isDirectory()) return undefined;
+        scan = findMigrations(real);
+        if (scan.sets.length === 0) return undefined;
+      }
+    }
+    const { sets, skipped } = chooseSets(scan, wanted, (p) => this.show(p));
+    let total = 0;
+    const read = sets.map((set) => {
+      const selected = selectMigrations(set.files, { ...(paths ? { paths } : {}), ...(last !== undefined ? { last } : {}) });
+      const files = loadMigrations(selected, { fileBytes: MAX_FILE_BYTES, totalBytes: MAX_TOTAL_BYTES }, (p) => this.show(p));
+      total += files.reduce((n, f) => n + f.sql.length, 0);
+      if (total > MAX_TOTAL_BYTES) throw new LintFailure(`The migrations hold more than ${MAX_TOTAL_BYTES / 1_000_000} MB of SQL. Use the CLI for them.`);
+      return { set, directory: this.show(set.directory), files };
+    });
+    return { dialect: sets[0]!.dialect, sets: read.filter((s) => s.files.length > 0), skipped };
+  }
+
+  /** Undefined when the project cannot be searched, which must not get in the way of a file that was named. */
+  private scan(): ProjectScan | undefined {
+    try {
+      return findMigrations(this.base);
+    } catch (e) {
+      if (e instanceof LintFailure) return undefined;
+      throw e;
+    }
   }
 
   /** One .sql file, or all of them in a directory. */
@@ -76,12 +166,12 @@ export class Project {
     return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
   }
 
-  /** Real path of a .sql file or a directory in the project. */
-  private locate(path: string): string {
+  /** Real path of a .sql file or a directory in the project. ops: the ops.json of Prisma 8 is fine too. */
+  private locate(path: string, ops = false): string {
     const denied = (): LintFailure => new LintFailure('Only .sql files and directories inside the project can be read.');
     const requested = resolve(this.base, path);
     if (path.includes('\0') || !this.inside(requested)) throw denied();
-    const isSql = (p: string): boolean => extname(p).toLowerCase() === '.sql';
+    const isSql = (p: string): boolean => extname(p).toLowerCase() === '.sql' || (ops && basename(p) === 'ops.json');
     let real: string;
     let isDirectory: boolean;
     try {

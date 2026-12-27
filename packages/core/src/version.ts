@@ -21,6 +21,8 @@ export function atLeast(v: Version, major: number, minor = 0, patch = 0): boolea
 export function resolveVersion(dialect: Dialect, input?: string): { version: Version; text: string } {
   const version = parseVersion(input ?? DEFAULT_VERSION[dialect]);
   if (dialect === 'mysql' && !atLeast(version, 8)) throw new Error('MySQL versions before 8.0 are not supported.');
+  // Newer means fewer findings, so the version of the wrong server must not pass.
+  if (dialect === 'mysql' && atLeast(version, 13)) throw new Error(`MySQL ${version[0]} does not exist. Is this the version of a PostgreSQL server?`);
   if (dialect === 'postgres' && !atLeast(version, 14)) {
     throw new Error('PostgreSQL versions before 14 are not supported.');
   }

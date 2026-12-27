@@ -101,6 +101,15 @@ const BEFORE_SLOW = [
   'ANALYZE t',
   'SELECT count(*) FROM t',
 ];
+const ONE_QUERY = [
+  'CREATE INDEX CONCURRENTLY i ON t (d)',
+  '-- CreateIndex\nCREATE INDEX CONCURRENTLY i ON t (d);\n',
+  "SET lock_timeout = '5s'; CREATE INDEX CONCURRENTLY i ON t (d)",
+  'CREATE INDEX CONCURRENTLY i ON t (d); CREATE INDEX CONCURRENTLY j ON t (e)',
+  'BEGIN; COMMIT; CREATE INDEX CONCURRENTLY i ON t (d)',
+  'DROP INDEX CONCURRENTLY ta',
+  'DROP INDEX CONCURRENTLY ta; SELECT 1',
+];
 const BLOCKING = ['AccessExclusiveLock', 'ShareRowExclusiveLock'];
 
 const PROBE = `CREATE OR REPLACE FUNCTION probe(q text) RETURNS text LANGUAGE plpgsql AS $$
@@ -167,6 +176,14 @@ function check(version, name) {
     const blocks = held.some((l) => /^(Share|ShareRowExclusive|Exclusive|AccessExclusive)Lock$/.test(l));
     const reported = lint(`${sql}; UPDATE u SET id = id;`, { ...options(), singleTransaction: true }).diagnostics.some((d) => d.ruleId === 'pg/long-lock-in-transaction');
     if (blocks !== reported) problems.push(`${sql}; UPDATE ...\n    server holds: ${held.join(', ') || 'nothing'}\n    linter: ${reported ? 'reported' : 'not reported'}`);
+  }
+  // Prisma sends a file as one query, as "psql -c" does. Several statements are then one transaction.
+  for (const sql of ONE_QUERY) {
+    checks++;
+    psql(SETUP, true);
+    const run = docker(['exec', name, 'psql', '-U', 'postgres', '-qAt', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
+    const refused = lint(sql, { ...options(), runner: 'prisma' }).diagnostics.some((d) => d.ruleId === 'pg/require-concurrent-index' && d.severity === 'error');
+    if ((run.status !== 0) !== refused) problems.push(`as one query: ${sql}\n    server: ${run.stderr.trim() || 'accepted'}\n    linter: ${refused ? 'reported' : 'not reported'}`);
   }
   return { checks, problems };
 }

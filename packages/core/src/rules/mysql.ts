@@ -64,8 +64,29 @@ function ghOst(table: string, alter: string): string {
   return `gh-ost --table=${plainName} --alter="${alter}" (or pt-online-schema-change with the same --alter)`;
 }
 
+/** Prisma puts all changes of a table into one ALTER TABLE, and one action decides for all of them. */
+function allActionsTake(stmt: Statement, ctx: RuleContext, clause: string, atEnd = false): boolean {
+  // Asked again for each of what can be thousands of actions.
+  const known = ACTIONS_TAKE.get(stmt) ?? new Map<string, boolean>();
+  ACTIONS_TAKE.set(stmt, known);
+  const key = `${clause} ${atEnd}`;
+  const answer = known.get(key) ?? checkActions(stmt, ctx, clause, atEnd);
+  known.set(key, answer);
+  return answer;
+}
+const ACTIONS_TAKE = new WeakMap<Statement, Map<string, boolean>>();
+
+function checkActions(stmt: Statement, ctx: RuleContext, clause: string, atEnd: boolean): boolean {
+  const ops = atEnd ? stmt.ops.map((op) => (op.op === 'add_column' ? { ...op, position: undefined } : op) as DdlOp) : stmt.ops;
+  const classes = classifyMysqlOps(ops, stmt.mysqlAlter!.table, ctx.version, ctx.history);
+  return classes.every((c) => (clause === 'ALGORITHM=INSTANT' ? c === 'instant' || c === 'metadata' : !blocksWrites(c)));
+}
+
 /** Steps and SQL for the same statement with another ALGORITHM / LOCK clause. */
-function clauseGuide(stmt: Statement, clause: string, then: string[], skip: { start: number; end: number }[] = []): Pick<SafeRewriteGuide, 'steps' | 'sql'> {
+function clauseGuide(stmt: Statement, ctx: RuleContext, clause: string, then: string[], skip: { start: number; end: number }[] = []): Pick<SafeRewriteGuide, 'steps' | 'sql'> {
+  if (!allActionsTake(stmt, ctx, clause, skip.length > 0)) {
+    return { steps: [`Move this action into an ALTER TABLE of its own, with ${clause}. MySQL refuses that clause for the statement as a whole, because another action in it cannot run that way.`, ...then] };
+  }
   const { sql, step } = withClause(stmt, clause, skip);
   return { steps: [step, ...then], ...(sql ? { sql } : {}) };
 }
@@ -233,7 +254,7 @@ export const unsafeColumnTypeChange: Rule = {
           !certain && oftenFree
             ? {
                 summary: `Add ${INPLACE}. MySQL then refuses the statement instead of copying the table.`,
-                ...clauseGuide(stmt, INPLACE, [
+                ...clauseGuide(stmt, ctx, INPLACE, [
                   'It succeeds without blocking writes when the change is compatible.',
                   'If MySQL answers with error 1846, the change needs a copy: use gh-ost or pt-online-schema-change.',
                 ]),
@@ -271,15 +292,17 @@ export const addColumnPositionLock: Rule = {
     if (!alter || atLeast(ctx.version, 8, 0, 29) || alter.clause.algorithm === 'INPLACE') return [];
     const rejected = alter.clause.algorithm === 'INSTANT';
     const classes = classifyMysqlOps(stmt.ops, alter.table, ctx.version, ctx.history);
-    const atEnd = classifyMysqlOps(stmt.ops.map((op) => ({ ...op, position: undefined }) as DdlOp), alter.table, ctx.version, ctx.history);
+    const atEnd = classifyMysqlOps(stmt.ops.map((op) => (op.op === 'add_column' ? { ...op, position: undefined } : op) as DdlOp), alter.table, ctx.version, ctx.history);
     return stmt.ops.flatMap((op, i): Finding[] => {
       // Where the action copies the table anyway, the position is not the problem.
       if (op.op !== 'add_column' || !op.position || classes[i] !== 'online-rebuild') return [];
+      // Nor where the end of the table would be worse, next to a virtual column that then moves.
+      if (atEnd[i] === 'copy') return [];
       // Nor where the table is rebuilt for another reason as well.
       if (atEnd[i] === 'online-rebuild' && atLeast(ctx.version, 8, 0, 12)) return [];
       const clause = bestAddColumnClause(ctx);
       const ranges = stmt.ops.flatMap((o) => (o.op === 'add_column' && o.positionRange ? [o.positionRange] : []));
-      const keep = withClause(stmt, INPLACE).sql;
+      const keep = allActionsTake(stmt, ctx, INPLACE) ? withClause(stmt, INPLACE).sql : undefined;
       return [
         {
           offset: op.offset,
@@ -294,6 +317,7 @@ export const addColumnPositionLock: Rule = {
             summary: `Drop ${op.position} and add the column at the end. Column order has no effect on queries that name their columns.`,
             ...clauseGuide(
               stmt,
+              ctx,
               clause,
               [
                 ...(clause === INPLACE ? ['Before 8.0.12 every ADD COLUMN rebuilds the table. This one stays online.'] : []),
@@ -349,7 +373,7 @@ export const dropColumnRebuild: Rule = {
           lockImpact: rejected ? REJECTED_IMPACT : ONLINE_REBUILD_IMPACT,
           safeRewriteGuide: {
             summary: 'Accept an online rebuild explicitly for small tables. Use an online schema change tool for large ones.',
-            ...clauseGuide(stmt, INPLACE, [
+            ...clauseGuide(stmt, ctx, INPLACE, [
               'First deploy code that no longer reads or writes the column.',
               `Large table or lag-sensitive replicas: ${ghOst(op.table, `DROP COLUMN ${quoteName(op.column, 'mysql').replaceAll('`', '')}`)}.`,
               recent
@@ -404,7 +428,7 @@ export const instantDdlBug: Rule = {
         safeRewriteGuide: {
           summary: `Upgrade to 8.0.30 or later first.${inplace ? ' Until then rebuild the table online instead.' : ''}`,
           ...(inplace
-            ? clauseGuide(stmt, INPLACE, rebuild)
+            ? clauseGuide(stmt, ctx, INPLACE, rebuild)
             : { steps: ['Until then use gh-ost or pt-online-schema-change. MySQL cannot combine this change with a virtual column or functional index and ALGORITHM=INPLACE.', ...rebuild] }),
         },
       },
@@ -521,7 +545,8 @@ export const missingLockClause: Rule = {
       ];
     }
     if (lock === 'NONE' || (algorithm === 'INPLACE' && cls === 'copy')) {
-      if (!blocks || stmt.ops.some((op) => ctx.reported.has(op.offset))) return [];
+      // The action that blocks may be another one than the one that was reported.
+      if (!blocks || stmt.ops.some((op, i) => blocksWrites(classes[i]!) && ctx.reported.has(op.offset))) return [];
       return find(
         'error',
         `${what} on ${table} cannot run with ${lock === 'NONE' ? 'LOCK=NONE' : 'ALGORITHM=INPLACE'}.`,
@@ -670,7 +695,7 @@ function clauseFix(stmt: Statement, ctx: RuleContext, cls: MysqlDdlClass): SafeR
   const instant = (cls === 'instant' || cls === 'metadata') && bestAddColumnClause(ctx) !== INPLACE;
   return {
     summary: `Add ${instant ? 'ALGORITHM=INSTANT' : INPLACE}, so MySQL fails fast instead of silently locking the table.`,
-    ...clauseGuide(stmt, instant ? 'ALGORITHM=INSTANT' : INPLACE, [
+    ...clauseGuide(stmt, ctx, instant ? 'ALGORITHM=INSTANT' : INPLACE, [
       instant
         ? `If MySQL rejects INSTANT for this table, retry with ${INPLACE}, which rebuilds the table online.`
         : 'If MySQL rejects it, the change needs a table copy: use gh-ost or pt-online-schema-change.',

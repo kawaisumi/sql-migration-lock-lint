@@ -29,6 +29,8 @@ const ACTIONS = [
   'ADD COLUMN z INT AS (a + 1) STORED',
   'ADD COLUMN z INT AS (a + 1) VIRTUAL',
   'ADD COLUMN z INT AS (a + 1) VIRTUAL, ADD COLUMN y INT',
+  'ADD COLUMN z INT AS (a + 1) VIRTUAL, ADD COLUMN y INT AFTER a',
+  'ADD COLUMN z INT AS (a + 1) VIRTUAL, DROP COLUMN n',
   'ADD COLUMN z INT AS (a + 1) VIRTUAL, ADD INDEX i (a)',
   'ADD COLUMN z INT AS (a + 1) VIRTUAL, ADD INDEX i (z)',
   'ADD COLUMN z INT AS (a + 1) VIRTUAL, ADD INDEX i (a, z)',
@@ -87,10 +89,34 @@ const SMALL = [
   'ALTER INDEX kb INVISIBLE',
   'RENAME TO t2',
 ];
+/** Prisma puts all changes of a table into one statement. One action decides for all of them. */
+const COMBINED = [
+  'DROP COLUMN n, MODIFY d BIGINT',
+  'DROP COLUMN n, MODIFY b VARCHAR(10)',
+  'DROP COLUMN n, ADD INDEX i (a)',
+  'DROP COLUMN n, ADD FULLTEXT INDEX ft (b)',
+  'ADD COLUMN z INT, MODIFY d BIGINT',
+  'ADD COLUMN z INT AFTER a, MODIFY d BIGINT',
+  'ADD COLUMN z INT AFTER a, ADD INDEX i (a)',
+  'ADD COLUMN z INT AFTER a, ADD FULLTEXT INDEX ft (b)',
+  'ADD COLUMN z INT, ADD INDEX i (a)',
+  'ADD INDEX i (a), MODIFY d BIGINT',
+  'RENAME INDEX kb TO kb2, ADD COLUMN z INT',
+];
 /** Whole statements. Their clauses are separated by spaces. */
 const INDEX_STATEMENTS = ['CREATE INDEX i ON t (a)', 'CREATE UNIQUE INDEX i ON t (a)', 'CREATE FULLTEXT INDEX i ON t (b)', 'DROP INDEX kb ON t'];
 
 const REBUILDS = ['ADD COLUMN z INT', 'ADD COLUMN z INT AFTER a', 'DROP COLUMN a', 'DROP COLUMN b', 'MODIFY n INT NOT NULL', 'ADD INDEX i (a)', 'FORCE', 'MODIFY b VARCHAR(60)', 'MODIFY w VARCHAR(310)', 'ENGINE=InnoDB'];
+/** Column a is left out, because the virtual column needs it. */
+const REBUILDS_WITH_VIRTUAL = [
+  ...REBUILDS.filter((a) => a !== 'DROP COLUMN a'),
+  'DROP COLUMN d',
+  'ADD COLUMN z INT FIRST',
+  'ADD COLUMN z INT, ADD INDEX i (n)',
+  'MODIFY n INT AFTER id',
+  'MODIFY d BIGINT',
+  'ROW_FORMAT=COMPACT',
+];
 const partitioned = (by) => CREATE_T.replace(/;$/, ` ${by};`);
 const range = partitioned('PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))');
 
@@ -99,10 +125,15 @@ function tables(version) {
   const instantAdd = atLeast(version, 12);
   const versions = (n) => CREATE_T + Array.from({ length: n }, (_, i) => ` ALTER TABLE t ADD COLUMN x${i} INT, ALGORITHM=INSTANT;`).join('');
   return [
-    { create: CREATE_T, actions: [...ACTIONS, ...SMALL, ...since], statements: [...INDEX_STATEMENTS, 'OPTIMIZE TABLE t'] },
+    { create: CREATE_T, actions: [...ACTIONS, ...SMALL, ...COMBINED, ...since], statements: [...INDEX_STATEMENTS, 'OPTIMIZE TABLE t'] },
     { create: CREATE_T.replace('KEY kb (b)', 'KEY kb (b), FULLTEXT KEY ft (w)'), actions: [...REBUILDS, 'DROP INDEX ft', 'DROP INDEX ft, ADD COLUMN z INT'] },
     { create: CREATE_T.replace(/;$/, ' ROW_FORMAT=COMPRESSED;'), actions: [...REBUILDS, 'ROW_FORMAT=DYNAMIC, ADD COLUMN z INT'] },
-    { create: CREATE_T.replace('w VARCHAR(300)', 'w VARCHAR(300), g INT AS (a + 1) VIRTUAL'), actions: ['DROP COLUMN g', 'ADD COLUMN z INT', 'DROP COLUMN g, DROP COLUMN n', 'DROP COLUMN g, ADD INDEX i (a)'] },
+    { create: CREATE_T.replace('w VARCHAR(300)', 'w VARCHAR(300), g INT AS (a + 1) VIRTUAL'), actions: [...REBUILDS_WITH_VIRTUAL, 'DROP COLUMN g', 'DROP COLUMN g, DROP COLUMN n', 'DROP COLUMN g, ADD INDEX i (a)', 'DROP COLUMN g, ADD COLUMN z INT AFTER a', 'DROP COLUMN g, ADD COLUMN z INT', 'ADD INDEX i (g)', 'ADD COLUMN z INT AS (d + 1) VIRTUAL'] },
+    { create: CREATE_T.replace('w VARCHAR(300)', 'w VARCHAR(300), g INT AS (a + 1) VIRTUAL, KEY kg (g)'), actions: [...REBUILDS_WITH_VIRTUAL, 'DROP COLUMN g', 'DROP INDEX kg', 'DROP INDEX kg, ADD COLUMN z INT AFTER a'] },
+    {
+      create: CREATE_T.replace('w VARCHAR(300)', 'w VARCHAR(300), g INT AS (a + 1) VIRTUAL, h INT, k INT'),
+      actions: ['DROP COLUMN h', 'DROP COLUMN n', 'ADD COLUMN z INT AFTER h', 'ADD COLUMN z INT AFTER g', 'ADD COLUMN z INT AFTER n', 'ADD COLUMN z INT AFTER w', 'DROP COLUMN g, ADD COLUMN z INT', 'DROP COLUMN g, ADD COLUMN z INT AFTER h', 'DROP COLUMN h, ADD COLUMN z INT', 'DROP COLUMN n, ADD COLUMN z INT', 'DROP COLUMN n, DROP COLUMN h', 'DROP COLUMN n, ADD COLUMN z INT AFTER a', 'DROP COLUMN n, ADD COLUMN z INT AFTER h', 'MODIFY k INT AFTER g', 'MODIFY k INT AFTER n'],
+    },
     ...(atLeast(version, 13) ? [{ create: CREATE_T.replace('KEY kb (b)', 'KEY kb (b), KEY kf ((n + 1))'), actions: ['ADD COLUMN z INT', 'ADD COLUMN z INT AFTER a', 'DROP COLUMN w', 'DROP INDEX kf', 'DROP INDEX kf, ADD COLUMN z INT', 'ADD INDEX i (a)', 'FORCE'] }] : []),
     {
       create: range,

@@ -184,12 +184,12 @@ function parseCheck(c: Cursor): boolean {
   return true;
 }
 
-function parsePosition(c: Cursor): { position: ColumnPosition; positionRange: SourceRange } | undefined {
+function parsePosition(c: Cursor): { position: ColumnPosition; after?: string; positionRange: SourceRange } | undefined {
   const start = c.offset;
   const position = c.eat('FIRST') ? 'FIRST' : c.eat('AFTER') ? 'AFTER' : undefined;
   if (!position) return undefined;
-  if (position === 'AFTER') c.ident();
-  return { position, positionRange: { start, end: c.previousEnd } };
+  const after = position === 'AFTER' ? c.ident() : undefined;
+  return { position, ...(after !== undefined ? { after } : {}), positionRange: { start, end: c.previousEnd } };
 }
 
 /** Name, parts and options after KEY / INDEX. */
@@ -518,6 +518,7 @@ function parseAction(c: Cursor, table: string, { ops, unchecked }: Ddl): void {
       offset,
       ...(newName !== undefined ? { newName } : {}),
       ...(position ? { position: position.position } : {}),
+      ...(position?.after !== undefined ? { after: position.after } : {}),
     });
     pushInline(def, column, ops, offset);
     return;

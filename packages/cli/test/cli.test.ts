@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -224,4 +224,110 @@ describe('output', () => {
   it('explains a rule', () => {
     expect(run(['explain', 'mysql/add-column-position-lock']).stdout).toContain('8.0.29+');
   });
+});
+
+describe('check: Prisma and Drizzle without any path', () => {
+  const PROJECTS = fileURLToPath(new URL('../../core/test/projects', import.meta.url));
+  const copy = (project: string, to = '.'): void => cpSync(join(PROJECTS, project), join(cwd, to), { recursive: true });
+  const files = (r: { stdout: string }): string[] => JSON.parse(r.stdout).results.map((x: { file: string }) => x.file);
+  const JSON_OUT = ['--format', 'json'];
+
+  it('is the command that runs when none is given', () => {
+    copy('prisma-6-postgresql');
+    const r = run([]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toBe('Prisma for PostgreSQL in prisma/migrations: checking 2 migrations\n');
+    expect(r.stdout).toContain('prisma/migrations/20261228000000_change/migration.sql:21:1');
+    expect(run(['check', '.']).stdout).toBe(r.stdout);
+    expect(run(['prisma']).stdout).toBe(r.stdout);
+    expect(run(['--version', '16', '--last', '1', ...JSON_OUT]).stdout).toContain('"files": 1');
+  });
+
+  it('--last reads the older ones for the table definitions only', () => {
+    copy('drizzle-mysql');
+    expect(files(run(['--last', '1', ...JSON_OUT]))).toEqual(['drizzle/0002_dropbody.sql']);
+    for (const bad of ['0', 'x', '-1', '1.5']) expect(run(['--last', bad]).status, bad).toBe(2);
+  });
+
+  it('--only takes the output of git, also from a directory below the repository', () => {
+    copy('drizzle-postgresql', 'web');
+    const list = 'web/drizzle/0001_change.sql\nweb/drizzle/meta/_journal.json\n';
+    const r = run(['--only', '-', ...JSON_OUT], list);
+    expect(files(r)).toEqual(['web/drizzle/0001_change.sql']);
+    expect(r.stderr).toContain('checking 1 of 3 migrations');
+    file('changed.txt', list.replaceAll('\n', '\0'));
+    expect(files(run(['--only', 'changed.txt', ...JSON_OUT]))).toEqual(['web/drizzle/0001_change.sql']);
+    const below = spawnSync(process.execPath, [MAIN, '--only', '../changed.txt', ...JSON_OUT], { cwd: join(cwd, 'web'), encoding: 'utf8' });
+    expect(files(below)).toEqual(['drizzle/0001_change.sql']);
+  });
+
+  it('--only without a migration is fine, and says so', () => {
+    copy('prisma-7');
+    file('src/a.ts', '');
+    file('sql/report.sql', '');
+    const r = run(['--only', '-'], 'src/a.ts\nsql/report.sql\n');
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain('names no migration');
+    expect(r.stderr).toContain('Not checked, because Prisma and Drizzle do not run them: sql/report.sql');
+    expect(run(['--only', '-', '--format', 'sarif'], '').status).toBe(0);
+  });
+
+  it('--only with a list that cannot be right is an error', () => {
+    copy('prisma-7');
+    expect(run(['--only', '-'], 'other/base/migration.sql\n').stderr).toContain('None of the files that --only lists exists');
+    expect(run(['--only', '-'], '"db/migrations/\\303\\251/migration.sql"\n').stderr).toContain('git diff -z');
+    expect(run(['--only', 'missing.txt']).status).toBe(2);
+    expect(run(['--only', '-', '--last', '1'], '').status).toBe(2);
+  });
+
+  it('uses the configuration, also one next to the project', () => {
+    copy('prisma-6-mysql', 'api');
+    file('api/.locklintrc.json', '{ "version": "8.0.36", "failOn": "never" }');
+    const r = run(['check', 'api', ...JSON_OUT]);
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout).results[0].version).toBe('8.0.36');
+    expect(run(['check', 'api', '-d', 'postgres', '--version', '16']).stderr).toContain('is for mysql, not for postgres');
+    expect(run(['check', 'api', '--version', '16']).status).toBe(2);
+  });
+
+  it('2 and a reason when nothing was checked', () => {
+    file('a.sql', ERROR);
+    expect(run([])).toMatchObject({ status: 2, stdout: '' });
+    expect(run(['a.sql']).stderr).toContain('lock-lint lint <file>');
+    expect(run(['rulez']).stderr).toContain('--help');
+  });
+
+  it('--tool-version and --help still work', () => {
+    expect(run(['--tool-version'])).toMatchObject({ status: 0, stdout: expect.stringMatching(/^\d+\.\d+\.\d+\n$/) });
+    expect(run(['--help']).stdout).toContain('check');
+  });
+});
+
+it('the workflow in examples works in a pull request', () => {
+  const yaml = readFileSync(new URL('../../../examples/github-actions.yml', import.meta.url), 'utf8');
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const npx = `npx --yes sql-migration-lock-lint@${version}`;
+  expect(yaml).toContain(npx);
+  expect(readFileSync(new URL('../../../README.md', import.meta.url), 'utf8')).toContain(yaml.split('\n').slice(2).join('\n'));
+  const commands = [...yaml.matchAll(/- run: (.*)/g)].map((m) => m[1]!.replace(npx, `"${process.execPath}" "${MAIN}"`));
+  const temp = mkdtempSync(join(tmpdir(), 'lock-lint-runner-'));
+  const sh = (script: string): { status: number | null; stdout: string; stderr: string } =>
+    spawnSync('bash', ['-e', '-c', script], { cwd, encoding: 'utf8', env: { ...process.env, RUNNER_TEMP: temp } });
+  const git = 'git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false';
+  const migration = 'db/prisma/migrations';
+  file(`${migration}/migration_lock.toml`, 'provider = "mysql"\n');
+  file(`${migration}/1_init/migration.sql`, 'CREATE TABLE t (id INT PRIMARY KEY, a INT); DROP TABLE old;');
+  // The merge commit that GitHub checks out: first the target branch, then the pull request.
+  const open = `rm -rf .git && git init -q -b main . && ${git} add -A && ${git} commit -qm base && git checkout -qb change`;
+  const merge = `${git} add -A && ${git} commit -qm change && git checkout -q main && ${git} merge -q --no-ff -m merge change`;
+  expect(sh(open).stderr).toBe('');
+  file(`${migration}/2_größe/migration.sql`, 'ALTER TABLE t MODIFY a BIGINT;');
+  expect(sh(merge).status).toBe(0);
+  const bad = sh(commands.join('\n'));
+  expect(bad.status).toBe(1);
+  expect(bad.stderr).toContain('checking 1 of 2 migrations');
+  expect(bad.stdout).toContain('1 error, 0 warnings (1 file');
+  file('README.md', 'x');
+  expect(sh(`git checkout -qb docs && ${git} add -A && ${git} commit -qm docs && git checkout -q main && ${git} merge -q --no-ff -m merge docs`).status).toBe(0);
+  expect(sh(commands.join('\n')).status).toBe(0);
 });

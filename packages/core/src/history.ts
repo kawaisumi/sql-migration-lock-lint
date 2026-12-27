@@ -1,4 +1,4 @@
-import type { ColumnType, DdlOp, Dialect, IndexDef } from './types.js';
+import type { ColumnPlace, ColumnType, DdlOp, Dialect, IndexDef } from './types.js';
 
 export interface TableInfo {
   /** Undefined when the table was created without a column list. */
@@ -8,6 +8,18 @@ export interface TableInfo {
   compressed?: boolean;
   /** Statements that added or dropped a column with ALGORITHM=INSTANT. */
   rowVersions: number;
+}
+
+/** Of an InnoDB table. */
+export const MAX_COLUMNS = 1017;
+
+/** Without a position a column that is not in the list goes to its end, and another one stays where it is. */
+export function moveColumn(order: string[], column: string, { position, after }: ColumnPlace): string[] {
+  if (!position) return order.includes(column) ? order : [...order, column];
+  const rest = order.filter((c) => c !== column);
+  const at = position === 'FIRST' ? 0 : rest.indexOf((after ?? '').toLowerCase()) + 1;
+  // AFTER a column that is not known: at the start, where it is before everything else.
+  return [...rest.slice(0, at), column, ...rest.slice(at)];
 }
 
 const TEMP_SCHEMA = 'pg_temp';
@@ -170,7 +182,11 @@ export class SchemaHistory {
       }
       case 'add_column':
         if (op.ifNotExists && this.table(op.table)?.columns?.has(this.key(op.column))) break;
-        if (op.type) this.table(op.table)?.columns?.set(this.key(op.column), op.type);
+        if (op.type) {
+          const info = this.table(op.table);
+          info?.columns?.set(this.key(op.column), op.type);
+          if (info) this.place(info, op.column, op);
+        }
         break;
       case 'drop_column': {
         const info = this.table(op.table);
@@ -194,6 +210,8 @@ export class SchemaHistory {
             : op.type;
         if (op.newName !== undefined) this.renameColumn(op.table, op.column, op.newName);
         columns?.set(this.key(op.newName ?? op.column), type);
+        const info = this.table(op.table);
+        if (info && op.position) this.place(info, op.newName ?? op.column, op);
         break;
       }
       case 'convert_charset':
@@ -271,9 +289,8 @@ export class SchemaHistory {
   private renameColumn(table: string, column: string, to: string): void {
     const info = this.table(table);
     const from = this.key(column);
-    const type = info?.columns?.get(from);
-    info?.columns?.delete(from);
-    if (type) info?.columns?.set(this.key(to), type);
+    // Keeps its place, because the order of the columns matters next to virtual ones.
+    if (info?.columns?.has(from)) info.columns = new Map([...info.columns].map(([name, type]) => [name === from ? this.key(to) : name, type]));
     for (const index of info?.indexes ?? []) index.columns = index.columns.map((c) => (c === from ? this.key(to) : c));
     this.dropProofs(this.resolve(table), column);
   }
@@ -283,6 +300,12 @@ export class SchemaHistory {
     const key = this.resolve(table);
     const dot = key.indexOf('.');
     return dot === -1 ? name : `${key.slice(0, dot)}.${name}`;
+  }
+
+  private place(info: TableInfo, column: string, place: ColumnPlace): void {
+    const { columns } = info;
+    if (!columns || !place.position || columns.size > MAX_COLUMNS) return;
+    info.columns = new Map(moveColumn([...columns.keys()], this.key(column), place).map((name) => [name, columns.get(name)!]));
   }
 
   private forget(key: string): void {

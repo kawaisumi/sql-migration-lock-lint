@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { initialize, lint, lintFiles, type Diagnostic, type Dialect, type LintOptions } from '../src/index.js';
+import { initialize, lint, lintFiles, SchemaHistory, type Diagnostic, type Dialect, type LintOptions } from '../src/index.js';
 import { HARMLESS } from '../src/parser/postgres.js';
 import { loadFixtures } from './helpers.js';
 
@@ -144,7 +144,9 @@ describe('the state of the table decides', () => {
     ['FULLTEXT index: any rebuild copies', FULLTEXT, 'ALTER TABLE t ADD COLUMN z INT;', ['error SHARED']],
     ['... unless the index goes too', FULLTEXT, 'ALTER TABLE t DROP INDEX ft, ADD COLUMN z INT;', ['warning ONLINE_REBUILD']],
     ['compressed: not INSTANT', 'CREATE TABLE t (id INT) ROW_FORMAT=COMPRESSED;', 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INSTANT;', ['error NONE']],
-    ['indexed column: not INSTANT', PLAIN, 'ALTER TABLE t DROP COLUMN b;', ['warning ONLINE_REBUILD']],
+    ['indexed column: not INSTANT', PLAIN.replace(' v INT AS (a) VIRTUAL,', ''), 'ALTER TABLE t DROP COLUMN b;', ['warning ONLINE_REBUILD']],
+    // Error 1846 on a real 8.0.36, because the virtual column behind it moves.
+    ['... and in front of a virtual column: no INPLACE either', PLAIN, 'ALTER TABLE t DROP COLUMN b;', ['error SHARED']],
     ['virtual column: INSTANT', PLAIN, 'ALTER TABLE t DROP COLUMN v, ALGORITHM=INSTANT;', []],
     ['virtual and stored column in one statement: no INPLACE', PLAIN, 'ALTER TABLE t DROP COLUMN v, DROP COLUMN a, ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE']],
     ['functional index: no INPLACE ADD COLUMN', FUNCTIONAL, 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE']],
@@ -723,4 +725,43 @@ describe('safe needs a construct that is known', () => {
     "DO $$ BEGIN ALTER TABLE users ADD CONSTRAINT c CHECK (a IS NOT NULL) NOT VALID; EXCEPTION WHEN duplicate_object THEN NULL; END $$; ALTER TABLE users DROP CONSTRAINT c;",
     'ALTER TABLE users ADD CONSTRAINT c2 CHECK (a IS NOT NULL) NOT VALID; ALTER TABLE users RENAME CONSTRAINT c2 TO c3; ALTER TABLE users RENAME CONSTRAINT c TO c2; ALTER TABLE users DROP CONSTRAINT c2;',
   ])('a helper check never vouches for an older constraint: %s', (sql) => expect(verdict(timeout + sql, { ...pg, singleTransaction: false })).toBe('unchecked'));
+
+  describe('MySQL: a virtual column in the table', () => {
+    const table = 'CREATE TABLE t (id INT PRIMARY KEY, a INT, n INT, g INT AS (a + 1) VIRTUAL, h INT, KEY kg (a)); ';
+    const blocks = (action: string, version: string): boolean => {
+      const history = new SchemaHistory();
+      lint(table, { dialect: 'mysql', version, history });
+      return lint(`ALTER TABLE t ${action};`, { dialect: 'mysql', version, history }).diagnostics.some((d) => d.lockImpact.blocksWrites);
+    };
+    // Each line was checked on real servers, see verify/mysql.mjs.
+    it.each(['DROP COLUMN n', 'ADD COLUMN z INT AFTER a', 'ADD COLUMN z INT FIRST', 'MODIFY h INT AFTER a', 'DROP COLUMN g, ADD COLUMN z INT'])(
+      'copies the table when the virtual column moves: %s',
+      (action) => expect(blocks(action, '8.0.28')).toBe(true),
+    );
+    it.each(['DROP COLUMN h', 'ADD COLUMN z INT', 'ADD COLUMN z INT AFTER g', 'DROP COLUMN g', 'DROP COLUMN n, ADD COLUMN z INT AFTER a'])(
+      'writes continue when it keeps its place: %s',
+      (action) => expect(blocks(action, '8.0.28')).toBe(false),
+    );
+    it('INSTANT cannot drop a virtual column and add a stored one together', () => {
+      for (const version of ['8.0.29', '8.4.9', '9.7.1']) {
+        expect(blocks('DROP COLUMN g, ADD COLUMN z INT', version), version).toBe(true);
+        expect(blocks('ADD COLUMN z INT AFTER a', version), version).toBe(false);
+      }
+    });
+  });
+});
+
+describe('MySQL: one action decides for the whole ALTER TABLE', () => {
+  const run = (sql: string): Diagnostic[] => lintFiles([{ name: '1', sql: 'CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT, d TEXT);' }, { name: '2', sql }], { dialect: 'mysql', version: '8.0.28' })[1]!.diagnostics;
+  it('no clause is suggested that another action cannot take', () => {
+    const guide = run('ALTER TABLE t DROP COLUMN b, MODIFY c BIGINT;').find((d) => d.ruleId === 'mysql/drop-column-rebuild')!.safeRewriteGuide;
+    expect(guide.sql).toBeUndefined();
+    expect(guide.steps[0]).toContain('ALTER TABLE of its own');
+  });
+  it('a clause that the server refuses is an error, also when another action was reported', () => {
+    expect(run('ALTER TABLE t DROP COLUMN b, ADD FULLTEXT INDEX ft (d), LOCK=NONE;').map((d) => [d.ruleId, d.severity])).toContainEqual(['mysql/missing-lock-clause', 'error']);
+  });
+  it('the version of a PostgreSQL server does not count as a new MySQL', () => {
+    expect(() => lint('SELECT 1;', { dialect: 'mysql', version: '16' })).toThrow('MySQL 16 does not exist');
+  });
 });

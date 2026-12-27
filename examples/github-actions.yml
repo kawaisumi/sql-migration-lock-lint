@@ -1,0 +1,19 @@
+# Copy to .github/workflows/lock-lint.yml
+# Checks the Prisma and Drizzle migrations that a pull request adds or changes.
+name: SQL migrations
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  lock-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2 # the pull request and the branch it goes into
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: git diff -z --name-only --diff-filter=d HEAD^1 > "$RUNNER_TEMP/changed"
+      # Set your server version here or in .locklintrc.json. Many answers depend on it.
+      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed" --version 8.0.36

@@ -1,7 +1,7 @@
 # sql-migration-lock-lint
 
-> SQL migration linter for MySQL 8 and PostgreSQL. Reports which DDL statements lock or rewrite a table on a given server version (for example MySQL 8.0.28 and 8.0.30 differ for ADD COLUMN ... AFTER) and returns safe SQL to use instead. Every result has a verdict: safe, acknowledged, unchecked or unsafe. Also warns about lost data, breaking renames and locks held through a long transaction. CLI, SARIF and MCP server. Deterministic, offline, verified against real servers.
+> SQL migration linter for MySQL 8 and PostgreSQL. Reports which DDL statements lock or rewrite a table on a given server version (for example MySQL 8.0.28 and 8.0.30 differ for ADD COLUMN ... AFTER) and returns safe SQL to use instead. Every result has a verdict: safe, acknowledged, unchecked or unsafe. Also warns about lost data, breaking renames and locks held through a long transaction. Finds the migrations of Prisma (6, 7 and 8) and Drizzle in a project without configuration: `npx sql-migration-lock-lint`. CLI, GitHub Actions, SARIF and MCP server. Deterministic, offline, verified against real servers.
 
-- [README](https://github.com/kawaisumi/sql-migration-lock-lint/blob/main/README.md): install, CLI, MCP setup, rules, configuration
+- [README](https://github.com/kawaisumi/sql-migration-lock-lint/blob/main/README.md): install, Prisma and Drizzle, CI, CLI, MCP setup, rules, configuration
 - [Security](https://github.com/kawaisumi/sql-migration-lock-lint/blob/main/SECURITY.md): threat model and what the output can contain
 - [Verification scripts](https://github.com/kawaisumi/sql-migration-lock-lint/tree/main/verify): comparison with real MySQL and PostgreSQL servers

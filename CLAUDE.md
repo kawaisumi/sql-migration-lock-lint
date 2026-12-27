@@ -25,7 +25,7 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 - Severity: error when writes are blocked, data is at risk or the server rejects the statement; warning for an online rebuild or an unknown outcome; info for hints.
 - A suggestion never replaces a blocking statement with the same one plus a clause that accepts the lock. Say in `steps` what a person has to agree to.
 - One problem gives one finding. A general rule skips what a specific rule reported (`ctx.reported`).
-- No network, child process or environment access in `packages/*/src`.
+- No network, child process or environment access in `packages/*/src`. A project that is checked never gets to run code: recognize a tool by its generated files, never by loading its configuration.
 - Every rule needs at least 2 unsafe and 2 safe fixture lines, and `safeRewriteGuide.sql` has to pass the linter itself.
 - Runtime dependencies must be compatible with MIT. `sql-parser-cst` is GPL and cannot be used.
 
@@ -69,3 +69,7 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - Lines after `COPY ... FROM stdin` are data, not SQL.
 - `ALTER INDEX x RENAME` also renames a table `x`. Only an index that this run created is known to be one.
 - What a file creates vouches for that kind of object only: a new sequence `users` says nothing about a table `users`. Tracking ends with every operation that is not known to keep the object.
+- Next to a virtual column MySQL copies the table, and blocks writes, when an action changes the place of that column. Only the order of the columns tells, so `SchemaHistory` keeps it (`shiftsVirtualColumn`).
+- A clause such as `ALGORITHM=INPLACE` counts for the whole `ALTER TABLE`. Prisma puts all changes of a table into one, so suggested SQL has to fit every action in it (`allActionsTake`).
+- What a generator writes is learned from files that it really generated (`packages/core/test/projects`), not from its documentation. Prisma 8 no longer writes `.sql` files.
+- A migration folder may be called `tear_down`. Only `down.sql` and a folder `down` undo something.

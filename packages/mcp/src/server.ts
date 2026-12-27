@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { notChecked, ruleCatalog, worstVerdict, type Diagnostic, type Dialect, type LintOptions, type LintResult } from 'sql-migration-lock-lint-core';
-import { LintFailure, type EngineHost } from 'sql-migration-lock-lint-core/node';
+import { CONFIG_NAME, finishResult, LintFailure, type Config, type EngineHost } from 'sql-migration-lock-lint-core/node';
 import { z } from 'zod';
 import pkg from '../package.json' with { type: 'json' };
 import { MAX_FILE_BYTES, Project } from './project-files.js';
@@ -10,11 +10,12 @@ import { MAX_FILE_BYTES, Project } from './project-files.js';
 const MAX_DIAGNOSTICS = 50;
 
 const dialect = z.enum(['mysql', 'postgres', 'postgresql', 'pg']).describe('Database of the SQL. postgresql and pg mean postgres.');
+const optionalDialect = dialect.optional().describe('Database of the SQL. Default: the dialect in .locklintrc.json, or the one that the Prisma or Drizzle migrations of the project are for.');
 const version = z
   .string()
   .max(40)
   .optional()
-  .describe('Server version, for example "8.0.28" or "15". Without it the oldest supported version is assumed.');
+  .describe('Server version, for example "8.0.28" or "15". Default: the version in .locklintrc.json, or the oldest supported one.');
 const detail = z
   .enum(['compact', 'full'])
   .optional()
@@ -23,7 +24,7 @@ const detail = z
 const singleTransaction = z
   .boolean()
   .optional()
-  .describe('PostgreSQL: true when the migration tool runs each file in one transaction without BEGIN in the file, as most tools do');
+  .describe('PostgreSQL: true when the migration tool runs each file in one transaction without BEGIN in the file, as most tools do. Known for Prisma and Drizzle.');
 const placeholders = z.record(z.string(), z.string()).optional().describe('Values for ${name} in the SQL, as Flyway uses it');
 
 const toDialect = (name: z.infer<typeof dialect>): Dialect => (name === 'mysql' ? 'mysql' : 'postgres');
@@ -60,6 +61,9 @@ const lintOutput = {
   safe: z.boolean().describe('True only for the verdict "safe"'),
   file: z.string().optional(),
   filesChecked: z.number().int().optional(),
+  migrations: z.array(z.object({ tool: z.string(), directory: z.string() })).optional().describe('Generated migrations that were recognized'),
+  skipped: z.array(z.string()).optional().describe('What was found but not checked'),
+  config: z.object({ file: z.string(), rulesOff: z.array(z.string()).optional() }).optional().describe('Configuration file that was used, and the rules that it switches off'),
   dialect: z.string(),
   version: z.string(),
   statements: z.number().int(),
@@ -80,11 +84,14 @@ interface Report {
   /** Name of the one file that was asked for. */
   file?: string;
   detail: 'compact' | 'full';
+  config?: Config | undefined;
+  migrations?: { tool: string; directory: string }[];
+  skipped?: string[];
 }
 
 const RANK = { error: 0, warning: 1, info: 2 } as const;
 
-function toResult({ results, file, detail }: Report): CallToolResult {
+function toResult({ results, file, detail, config, migrations, skipped = [] }: Report): CallToolResult {
   const all = results.flatMap(({ file: name, result }) => result.diagnostics.map((d) => ({ name, d })));
   let kept = all;
   if (all.length > MAX_DIAGNOSTICS) {
@@ -96,10 +103,14 @@ function toResult({ results, file, detail }: Report): CallToolResult {
   const verdict = worstVerdict(results.map(({ result }) => result.verdict));
   const ignored = results.flatMap(({ file: name, result }) => result.ignored.map((i) => ({ ...(name !== undefined ? { file: name } : {}), ...i })));
   const first = results[0]!.result;
+  const rulesOff = Object.entries(config?.rules ?? {}).flatMap(([id, setting]) => (setting === 'off' ? [id] : []));
   const structuredContent = {
     verdict,
     safe: verdict === 'safe',
     ...(file !== undefined ? { file } : results[0]!.file !== undefined ? { filesChecked: results.length } : {}),
+    ...(migrations ? { migrations } : {}),
+    ...(skipped.length > 0 ? { skipped } : {}),
+    ...(config ? { config: { file: CONFIG_NAME, ...(rulesOff.length > 0 ? { rulesOff } : {}) } } : {}),
     dialect: first.dialect,
     version: first.version,
     statements: results.reduce((n, { result }) => n + result.statements, 0),
@@ -130,10 +141,26 @@ function show({ endLine: _l, endColumn: _c, reason, lockImpact, safeRewriteGuide
   };
 }
 
-function fileOptions(input: { singleTransaction?: boolean | undefined; placeholders?: Record<string, string> | undefined }): Pick<LintOptions, 'singleTransaction' | 'placeholders'> {
+interface OptionInput {
+  dialect?: z.infer<typeof dialect> | undefined;
+  version?: string | undefined;
+  mode?: LintOptions['mode'] | undefined;
+  singleTransaction?: boolean | undefined;
+  placeholders?: Record<string, string> | undefined;
+}
+
+/** What the call says wins over the configuration of the project. */
+function lintOptions(input: OptionInput, config: Config | undefined, dialect: Dialect): Omit<LintOptions, 'history'> {
+  // A version of the other database says nothing about this one.
+  const version = input.version ?? (config?.dialect === undefined || config.dialect === dialect ? config?.version : undefined);
+  const singleTransaction = input.singleTransaction ?? config?.singleTransaction;
   return {
-    ...(input.singleTransaction !== undefined ? { singleTransaction: input.singleTransaction } : {}),
-    ...(input.placeholders !== undefined ? { placeholders: input.placeholders } : {}),
+    dialect,
+    placeholders: { ...config?.placeholders, ...input.placeholders },
+    ...(version !== undefined ? { version } : {}),
+    ...(input.mode ? { mode: input.mode } : {}),
+    ...(singleTransaction !== undefined ? { singleTransaction } : {}),
+    ...(config?.rules ? { rules: config.rules } : {}),
   };
 }
 
@@ -148,11 +175,17 @@ async function guarded(run: () => Promise<CallToolResult>): Promise<CallToolResu
 
 export function createServer(engine: EngineHost, root: string): McpServer {
   const project = new Project(root);
+  const wantedDialect = (input: OptionInput, config: Config | undefined): Dialect | undefined => (input.dialect ? toDialect(input.dialect) : config?.dialect);
+  const needDialect = (wanted: Dialect | undefined): Dialect => {
+    const dialect = wanted ?? project.detectDialect();
+    if (!dialect) throw new LintFailure(`Pass dialect: mysql or postgres. Neither ${CONFIG_NAME} nor the migrations of the project say it.`);
+    return dialect;
+  };
   const server = new McpServer(
     { name: 'sql-migration-lock-lint', version: pkg.version },
     {
       instructions:
-        'Deterministic checks for SQL migrations. Call lint_sql or lint_migration_file after you write or change SQL for MySQL 8 or PostgreSQL. Pass the real server version: many results depend on it. ' +
+        'Deterministic checks for SQL migrations. Call lint_sql or lint_migration_file after you write or change SQL for MySQL 8 or PostgreSQL. Pass the real server version unless .locklintrc.json has it: many results depend on it. ' +
         'Fix every error and look at every warning, then check again. safeRewriteGuide.sql can run as it is. safeRewriteGuide.template has <placeholders> that you must fill in from the real schema, never with made-up values. ' +
         'String literals of the input are never repeated: when a guide says to keep the statement, keep your own text. ' +
         'Stop when verdict is "safe". With "acknowledged" there is nothing left to fix either, but tell the user which effects (acknowledged, ignored) the SQL accepts. With "unchecked", tell the user which statements nobody checked. ' +
@@ -168,7 +201,7 @@ export function createServer(engine: EngineHost, root: string): McpServer {
         'Check SQL for table locks, table rewrites and risky queries on MySQL 8 or PostgreSQL. Returns findings with the lock impact and a concrete safe rewrite.',
       inputSchema: {
         sql: z.string().min(1).max(1_000_000).describe('One or more SQL statements'),
-        dialect,
+        dialect: optionalDialect,
         version,
         mode: z
           .enum(['migration', 'query'])
@@ -181,28 +214,35 @@ export function createServer(engine: EngineHost, root: string): McpServer {
       outputSchema: lintOutput,
       annotations,
     },
-    ({ sql, dialect, version, mode, singleTransaction, placeholders, detail = 'compact' }) =>
+    ({ sql, detail = 'compact', ...input }) =>
       guarded(async () => {
-        const options = { dialect: toDialect(dialect), ...(version !== undefined ? { version } : {}), ...(mode ? { mode } : {}), ...fileOptions({ singleTransaction, placeholders }) };
+        const config = project.config();
+        const options = lintOptions(input, config, needDialect(wantedDialect(input, config)));
         const [result] = await engine.lint({ files: [{ name: 'input.sql', sql }], options });
-        return toResult({ results: [{ result: result! }], detail });
+        return toResult({ results: [{ result: result! }], detail, config });
       }),
   );
 
   server.registerTool(
     'lint_migration_file',
     {
-      title: 'Lint a migration file or directory',
-      description: `Check a .sql migration file inside the project, or all of them in a directory (plain SQL, or files generated by Prisma, Drizzle, Knex and similar tools). Files of a directory are read in natural order, and what earlier ones create makes the later answers more precise. Up to ${MAX_FILE_BYTES / 1_000_000} MB per file.`,
+      title: 'Lint migration files',
+      description: `Check migration files inside the project. Without path it finds the migrations that Prisma and Drizzle generated, in any place, and knows their database and how they are run. With path: a file, or a directory with plain .sql files. Earlier files make the answers about later ones more precise. Up to ${MAX_FILE_BYTES / 1_000_000} MB per file.`,
       inputSchema: {
-        path: z.string().min(1).max(4096).describe('Path of the .sql file or directory, relative to the project directory'),
+        path: z
+          .string()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe('Path of the .sql file (Prisma 8: ops.json) or directory, relative to the project directory. Default: all migrations of Prisma and Drizzle'),
+        last: z.number().int().min(1).max(100_000).optional().describe('Prisma and Drizzle: report only the newest n migrations. The older ones are still read for the table definitions. Use 1 after you generate one.'),
         historyDir: z
           .string()
           .min(1)
           .max(4096)
           .optional()
-          .describe('Directory with all migrations. Its files before path are read for the table definitions, but not reported. Gives precise answers for a single new file.'),
-        dialect,
+          .describe('Directory with all migrations. Its files before path are read for the table definitions, but not reported. Not needed for Prisma and Drizzle.'),
+        dialect: optionalDialect,
         version,
         singleTransaction,
         placeholders,
@@ -211,13 +251,29 @@ export function createServer(engine: EngineHost, root: string): McpServer {
       outputSchema: lintOutput,
       annotations,
     },
-    ({ path, historyDir, dialect, version, singleTransaction, placeholders, detail = 'compact' }) =>
+    ({ path, last, historyDir, detail = 'compact', ...input }) =>
       guarded(async () => {
+        const config = project.config();
+        const wanted = wantedDialect(input, config);
+        const generated = historyDir === undefined ? project.readGenerated(path, wanted, last) : undefined;
+        if (generated) {
+          const options = lintOptions(input, config, generated.dialect);
+          const results: Report['results'] = [];
+          for (const { set, files } of generated.sets) {
+            const linted = await engine.lint({ files: files.map(({ lines: _l, problems: _p, ...f }) => f), options: { ...options, runner: set.runner } });
+            const reported = files.filter((f) => !f.historyOnly);
+            linted.forEach((result, i) => results.push({ file: reported[i]!.name, result: finishResult(result, reported[i]!) }));
+          }
+          const migrations = generated.sets.map(({ set, directory }) => ({ tool: set.tool, directory }));
+          return toResult({ results, detail, config, migrations, skipped: generated.skipped });
+        }
+        if (path === undefined) throw new LintFailure('historyDir needs a path.');
+        if (last !== undefined) throw new LintFailure('last works with the migrations of Prisma and Drizzle only.');
         const { isDirectory, files, links } = project.read(path);
         const earlier = historyDir === undefined ? [] : project.readEarlier(historyDir, path);
-        const options = { dialect: toDialect(dialect), ...(version !== undefined ? { version } : {}), ...fileOptions({ singleTransaction, placeholders }) };
+        const options = lintOptions(input, config, needDialect(wanted));
         const linted = await engine.lint({ files: [...earlier.map((f) => ({ ...f, historyOnly: true })), ...files], options });
-        if (!isDirectory) return toResult({ results: [{ result: linted[0]! }], file: files[0]!.name, detail });
+        if (!isDirectory) return toResult({ results: [{ result: linted[0]! }], file: files[0]!.name, detail, config });
         const missed = links.map((file) => ({
           file,
           result: {
@@ -228,7 +284,7 @@ export function createServer(engine: EngineHost, root: string): McpServer {
             ignored: [],
           },
         }));
-        return toResult({ results: [...linted.map((result, i) => ({ file: files[i]!.name, result })), ...missed], detail });
+        return toResult({ results: [...linted.map((result, i) => ({ file: files[i]!.name, result })), ...missed], detail, config });
       }),
   );
 

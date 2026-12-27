@@ -93,6 +93,13 @@ export interface LintResult {
 
 export type RuleSetting = 'off' | Severity | [Severity, Record<string, unknown>];
 
+/**
+ * prisma: up to version 7. Sends each file as one query, so several statements are one implicit transaction.
+ * prisma-8: BEGIN ... COMMIT around each migration. Skips a step whose result is already there.
+ * drizzle: BEGIN ... COMMIT around all migrations that are pending.
+ */
+export type Runner = 'prisma' | 'prisma-8' | 'drizzle';
+
 export interface LintOptions {
   dialect: Dialect;
   version?: string;
@@ -100,6 +107,8 @@ export interface LintOptions {
   rules?: Record<string, RuleSetting>;
   /** The migration tool runs each file in one transaction, although the file does not say BEGIN. PostgreSQL only. Undefined: not known, so problems are hints. */
   singleTransaction?: boolean;
+  /** The tool that runs the file, when it is known. PostgreSQL only. singleTransaction wins over what it implies. */
+  runner?: Runner;
   /** Values for ${name}, as Flyway and Liquibase use it. */
   placeholders?: Record<string, string>;
   /** The file undoes another one, so deleting and renaming is its purpose. */
@@ -110,6 +119,12 @@ export interface LintOptions {
 
 /** Position of an ADD / MODIFY column clause. */
 export type ColumnPosition = 'FIRST' | 'AFTER';
+
+export interface ColumnPlace {
+  position?: ColumnPosition;
+  /** Column named by AFTER. */
+  after?: string;
+}
 
 export interface ColumnType {
   /** Lower-case base type, for example varchar. */
@@ -200,6 +215,8 @@ export type DdlOp = OpBase &
         column: string;
         type?: ColumnType;
         position?: ColumnPosition;
+        /** Column named by AFTER. */
+        after?: string;
         /** Source range of FIRST / AFTER x. */
         positionRange?: SourceRange;
         /** DEFAULT (expression) in MySQL. */
@@ -215,6 +232,8 @@ export type DdlOp = OpBase &
         newName?: string;
         type: ColumnType;
         position?: ColumnPosition;
+        /** Column named by AFTER. */
+        after?: string;
         hasUsing?: boolean;
       }
     | { op: 'convert_charset'; table: string; charset?: string }
