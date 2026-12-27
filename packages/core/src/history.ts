@@ -92,6 +92,11 @@ export class SchemaHistory {
     if (info) info.rowVersions++;
   }
 
+  /** DISCARD TEMP */
+  dropTemporary(): void {
+    this.temporary.clear();
+  }
+
   /** After a rollback nothing that was recorded can be trusted. */
   clear(): void {
     for (const map of [this.tables, this.notNullChecks, this.provenNotNull, this.domains]) map.clear();
@@ -122,6 +127,10 @@ export class SchemaHistory {
           this.forget(this.resolve(t));
           this.temporary.delete(t);
         }
+        break;
+      case 'drop_data':
+        // Whatever was in it is gone.
+        if (op.name !== undefined) for (const key of [...this.tables.keys()]) if (key.startsWith(`${op.name}.`)) this.forget(key);
         break;
       case 'rename_table': {
         const from = this.resolve(op.from);

@@ -15,17 +15,23 @@ add.sql:1:19  error  mysql/add-column-position-lock
   why  Before 8.0.29, INSTANT can only add a column at the end of the table. MySQL rejects this statement.
   lock MySQL rejects the statement, so nothing is locked but the migration fails.
   fix  Drop AFTER and add the column at the end. Column order has no effect on queries that name their columns.
+     - If the position is required, accept the online rebuild explicitly: ALTER TABLE users ADD COLUMN nickname VARCHAR(50) AFTER email, ALGORITHM=INPLACE, LOCK=NONE;
+     - Upgrading to 8.0.30 or later makes any position INSTANT.
        ALTER TABLE users ADD COLUMN nickname VARCHAR(50), ALGORITHM=INSTANT;
+
+1 error, 0 warnings (1 file, 1 statement checked)
+Verdict: unsafe
 
 $ lock-lint lint add.sql --dialect mysql --version 8.0.30
 No problems found (1 file, 1 statement checked)
+Verdict: safe
 ```
 
 ## Why you can trust the answers
 
 - **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36, 8.4.8, 8.4.9, 9.0, 9.1 and 9.7, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, also for tables with a `FULLTEXT` or functional index, compression, partitions or used up row versions, and executes the suggested SQL. CI repeats this every week.
 - **Deterministic.** No model, no network access, no database connection. The same input always gives the same result.
-- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers is listed as unchecked.
+- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers, or a call of a function that the server does not ship, is listed as unchecked. A statement that blocks writes or deletes data is never `safe`, even when a clause or a comment accepts it.
 - **Your data stays out of the reports.** String literals from your SQL never appear in any output.
 
 ## Install
@@ -69,14 +75,24 @@ Files in one run are read as one history, and `--history` adds earlier files wit
 
 Without `--version` the oldest supported release is assumed (MySQL 8.0.0, PostgreSQL 14), which gives the strictest answer.
 
+### Transactions (PostgreSQL)
+
+A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. Tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
+
+A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by `-- lock-lint-no-transaction`.
+
+### Placeholders
+
+`${name}`, as Flyway writes it, gets its value from `--placeholder schema=app` or from `"placeholders": { "schema": "app" }` in the configuration. A statement with an unknown one is a `PARSE_ERROR` that names it. Values become part of the SQL, so do not pass secrets.
+
 ## MCP server for AI coding agents
 
 The server uses stdio and offers three read-only tools.
 
 | Tool | Purpose |
 | --- | --- |
-| `lint_sql({ sql, dialect, version?, mode?, detail? })` | A `verdict`, and findings with `lockImpact` and a `safeRewriteGuide` that contains SQL to use instead |
-| `lint_migration_file({ path, dialect, version?, historyDir?, detail? })` | The same for a `.sql` file or a whole directory inside the project |
+| `lint_sql({ sql, dialect, version?, mode?, singleTransaction?, placeholders?, detail? })` | A `verdict`, and findings with `lockImpact` and a `safeRewriteGuide` that contains SQL to use instead |
+| `lint_migration_file({ path, dialect, version?, historyDir?, singleTransaction?, placeholders?, detail? })` | The same for a `.sql` file or a whole directory inside the project |
 | `explain_rule({ ruleId, dialect })` | Locking background, version differences and a safe template |
 
 Answers are compact by default: an explanation is given with the first finding that needs it and not repeated. `detail: "full"` repeats it.
@@ -99,7 +115,7 @@ Cursor and other clients (`mcp.json`):
 
 A line such as this in `CLAUDE.md` or `AGENTS.md` makes agents use it:
 
-> After writing or changing a SQL migration, call `lint_sql` with our server version (MySQL 8.0.28) and apply `safeRewriteGuide` until `verdict` is `safe`. If it is `unchecked`, tell me which statements nobody checked.
+> After writing or changing a SQL migration, call `lint_sql` with our server version (MySQL 8.0.28) and apply `safeRewriteGuide` until `verdict` is `safe`. If it is `acknowledged` or `unchecked`, stop and tell me what the SQL accepts or which statements nobody checked. Never add an ignore comment on your own.
 
 ## Rules
 
@@ -115,7 +131,10 @@ A line such as this in `CLAUDE.md` or `AGENTS.md` makes agents use it:
 | `pg/constraint-without-not-valid` | error | `ADD FOREIGN KEY` / `ADD CHECK` without `NOT VALID` |
 | `pg/not-null-without-not-valid` | error | `SET NOT NULL` without a validated `CHECK` |
 | `pg/alter-column-type-rewrite` | error | `ALTER COLUMN TYPE` that rewrites the table |
-| `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout` |
+| `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout`, or with one above 10 minutes |
+| `pg/long-lock-in-transaction` | error, warning | `VALIDATE CONSTRAINT`, a large `UPDATE` or `INSERT ... SELECT` while the same transaction holds a lock that blocks writes |
+| `sql/data-loss` | warning | `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, and dropping a partition, schema or database |
+| `sql/breaking-rename` | warning | Renaming a table or column that running code still uses |
 | `sql/dml-without-where` | error | `UPDATE` / `DELETE` without a `WHERE`, or with one that is always true |
 | `sql/non-sargable-predicate` | warning | `DATE(created_at) = ...`, `LOWER(email) = ...` |
 | `sql/leading-wildcard-like` | warning | `LIKE '%keyword'` |
@@ -132,8 +151,11 @@ Every result has a `verdict`, so "nothing found" is never confused with "nothing
 | Verdict | Meaning |
 | --- | --- |
 | `safe` | Every statement was checked, and at most hints are left |
-| `unchecked` | Nothing was found, but some statements have no rule. Each one is listed as `UNCHECKED_STATEMENT` (info) |
+| `acknowledged` | Nothing is left to fix, but the SQL accepts an effect that a person has to know about: a clause such as `LOCK=SHARED` on a change that cannot run online, an ignore comment, or a severity that the configuration lowered to `info` |
+| `unchecked` | Nothing was found, but some statements have no rule or call an unknown function. Each one is listed as `UNCHECKED_STATEMENT` (info). Also when a finding was lowered to a hint, because the table may be new |
 | `unsafe` | At least one error or warning |
+
+Findings that comments hide are listed under `ignored`. A rule that the configuration switches `off` is the policy of the team: it is not listed and does not change the verdict. Exit codes follow `--fail-on`, not the verdict.
 
 ### Suggested SQL
 
@@ -157,6 +179,8 @@ The comment covers one statement: the one on its line, or the next one. `lock-li
   "dialect": "postgres",
   "version": "15",
   "failOn": "error",
+  "singleTransaction": true,
+  "placeholders": { "schema": "app" },
   "rules": {
     "sql/leading-wildcard-like": "off",
     "sql/limit-without-order-by": ["warning", { "maxOffset": 5000 }]
@@ -185,7 +209,8 @@ steps:
 - SQL inside application code, and the bodies of functions, procedures and triggers, are not checked. Static SQL in PostgreSQL `DO` blocks is checked.
 - MySQL `CREATE PROCEDURE` and compound triggers are reported as `PARSE_ERROR`.
 - PostgreSQL syntax is parsed with the PostgreSQL 18 grammar, so syntax that is too new for your server is not reported.
-- One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. After that it is reported as not checked.
+- One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. A CLI run may take up to 5 minutes. After that it is reported as not checked. A small file can need more than 100 MB of memory, because the parsers themselves are large.
+- What a function, procedure or trigger of your own does is not known. Calls of your own functions are listed as unchecked, triggers are not.
 - MariaDB, Aurora-specific DDL and other forks are not verified.
 
 ## Alternatives

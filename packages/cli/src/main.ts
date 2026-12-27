@@ -3,6 +3,7 @@ import {
   MAX_INPUT_LENGTH,
   notChecked,
   resolveVersion,
+  validatePlaceholders,
   ruleCatalog,
   type LintMode,
   type Severity,
@@ -18,7 +19,7 @@ const EXIT = { ok: 0, findings: 1, usage: 2 } as const;
 const RANK: Record<Severity | 'never', number> = { info: 0, warning: 1, error: 2, never: 3 };
 
 /** Generous, but a CI job must not hang on one file. */
-const LIMITS = { fileMs: 60_000, memoryMb: 2048 };
+const LIMITS = { fileMs: 60_000, totalMs: 300_000, memoryMb: 2048 };
 
 interface LintFlags {
   dialect?: string;
@@ -29,6 +30,8 @@ interface LintFlags {
   config?: string;
   history?: string;
   color: boolean;
+  singleTransaction?: boolean;
+  placeholder: string[];
 }
 
 async function readStdin(): Promise<string> {
@@ -57,6 +60,9 @@ async function runLint(targets: string[], flags: LintFlags): Promise<number> {
     throw new UsageError((e as Error).message);
   }
 
+  const singleTransaction = flags.singleTransaction ?? config.singleTransaction;
+  const placeholders = { ...config.placeholders, ...parsePlaceholders(flags.placeholder) };
+
   const stdin = targets.length === 0 || (targets.length === 1 && targets[0] === '-');
   if (stdin && process.stdin.isTTY) throw new UsageError('Pass a file or directory, or pipe SQL into the command.');
   const { files, links } = stdin ? { files: ['stdin.sql'], links: [] } : collectFiles(targets);
@@ -69,7 +75,14 @@ async function runLint(targets: string[], flags: LintFlags): Promise<number> {
   const engine = new EngineHost(new URL('./worker.js', import.meta.url), LIMITS);
   const results: FileResult[] = [];
   try {
-    const options = { dialect, mode: flags.mode as LintMode, ...(version !== undefined ? { version } : {}), ...(config.rules ? { rules: config.rules } : {}) };
+    const options = {
+      dialect,
+      mode: flags.mode as LintMode,
+      placeholders,
+      ...(singleTransaction !== undefined ? { singleTransaction } : {}),
+      ...(version !== undefined ? { version } : {}),
+      ...(config.rules ? { rules: config.rules } : {}),
+    };
     const linted = await engine.lint({ files: sources, options });
     linted.forEach((result, i) => results.push({ file: sources[earlier.length + i]!.name, ...result }));
   } catch (e) {
@@ -79,14 +92,27 @@ async function runLint(targets: string[], flags: LintFlags): Promise<number> {
     await engine.close();
   }
   for (const link of links) {
-    const diagnostics = [notChecked('Symbolic links that leave the directory are not followed.')];
+    const diagnostics = [notChecked('Symbolic links are not followed.')];
     const { version: text } = results[0] ?? { version: version ?? '' };
-    results.push({ file: displayPath(link), dialect, version: text, statements: 0, verdict: 'unsafe', diagnostics });
+    results.push({ file: displayPath(link), dialect, version: text, statements: 0, verdict: 'unsafe', diagnostics, ignored: [] });
   }
 
   await write(format(results, flags.format as Format, flags.color && useColor()));
   const failed = results.some((r) => r.diagnostics.some((d) => RANK[d.severity] >= RANK[failOn]));
   return failed ? EXIT.findings : EXIT.ok;
+}
+
+function parsePlaceholders(flags: string[]): Record<string, string> {
+  const pairs = flags.map((flag) => {
+    const at = flag.indexOf('=');
+    if (at < 1) throw new UsageError('Write --placeholder as name=value.');
+    return [flag.slice(0, at), flag.slice(at + 1)] as const;
+  });
+  try {
+    return Object.fromEntries(validatePlaceholders(Object.fromEntries(pairs)));
+  } catch (e) {
+    throw new UsageError((e as Error).message);
+  }
 }
 
 function useColor(): boolean {
@@ -145,6 +171,8 @@ async function main(argv: string[]): Promise<number> {
     .option('-f, --format <format>', 'text, json or sarif', 'text')
     .option('-c, --config <path>', 'configuration file (default: nearest .locklintrc.json)')
     .option('--history <dir>', 'migration directory whose earlier files are read first, but not reported')
+    .option('--single-transaction', 'the migration tool runs each file in one transaction (PostgreSQL)')
+    .option('--placeholder <name=value>', 'value for ${name} in the SQL, can be repeated', (value, all: string[]) => [...all, value], [] as string[])
     .option('--no-color', 'plain text output')
     .action(async (paths: string[], flags: LintFlags) => {
       exit = await runLint(paths, flags);

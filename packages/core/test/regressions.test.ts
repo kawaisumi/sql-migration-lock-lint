@@ -18,6 +18,9 @@ const one = (sql: string, o: LintOptions, rule: string): Diagnostic => {
   return found[0]!;
 };
 
+/** Without the two rules about what happens after the statement. */
+const aboutLocks = (diagnostics: Diagnostic[]): Diagnostic[] => diagnostics.filter((d) => d.ruleId !== 'sql/data-loss' && d.ruleId !== 'sql/breaking-rename');
+
 describe('suggested SQL holds no made-up value', () => {
   it.each([
     ["ALTER TABLE t ADD COLUMN state VARCHAR(10) NOT NULL DEFAULT 'new' AFTER email", my28, 'mysql/add-column-position-lock'],
@@ -111,7 +114,7 @@ describe('one problem, one finding', () => {
     ['ALTER TABLE t MODIFY a BIGINT', my],
     ['ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4', my],
     ['ALTER TABLE t DROP COLUMN a, ADD INDEX i (b)', my28],
-  ])('%s', (sql, options) => expect(all(sql, options)).toHaveLength(1));
+  ])('%s', (sql, options) => expect(aboutLocks(all(sql, options))).toHaveLength(1));
   it('still reports a second, worse problem', () => {
     expect(all('ALTER TABLE t DROP COLUMN a, DROP PRIMARY KEY', my28).map((d) => d.severity)).toContain('error');
   });
@@ -125,13 +128,13 @@ describe('severity follows from whether writes are blocked', () => {
     ['ALTER TABLE t FORCE', 'warning'],
     ['ALTER TABLE t ADD INDEX i (a)', 'info'],
     ['ALTER TABLE t ADD COLUMN a INT', 'info'],
-  ])('%s: %s', (sql, severity) => expect(all(sql, my28).map((d) => d.severity)).toEqual([severity]));
+  ])('%s: %s', (sql, severity) => expect(aboutLocks(all(sql, my28)).map((d) => d.severity)).toEqual([severity]));
 });
 
 describe('the state of the table decides', () => {
   const run = (create: string, sql: string, version = '8.0.36'): string[] => {
     const [, r] = lintFiles([{ name: '1', sql: create }, { name: '2', sql }], { dialect: 'mysql', version });
-    return r!.diagnostics.map((d) => `${d.severity} ${d.lockImpact.level}`);
+    return aboutLocks(r!.diagnostics).map((d) => `${d.severity} ${d.lockImpact.level}`);
   };
   const FULLTEXT = 'CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT, FULLTEXT KEY ft (b));';
   const PLAIN = 'CREATE TABLE t (id INT PRIMARY KEY, a INT, b VARCHAR(20), v INT AS (a) VIRTUAL, KEY kb (b));';
@@ -245,4 +248,203 @@ it('a down migration does not change what is known about the schema', () => {
     { name: 'm/2.up.sql', sql: 'ALTER TABLE t MODIFY a VARCHAR(100), ALGORITHM=INPLACE, LOCK=NONE;' },
   ];
   expect(lintFiles(files, my)[2]!.diagnostics).toHaveLength(1);
+});
+
+describe('a blocking statement is never safe', () => {
+  const verdict = (sql: string, o: LintOptions = my): string => lint(sql, o).verdict;
+
+  it.each([
+    'ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0), ALGORITHM=COPY, LOCK=SHARED',
+    'ALTER TABLE t ADD COLUMN b INT AS (a + 1) STORED, ALGORITHM=COPY, LOCK=SHARED',
+    'ALTER TABLE t ADD FULLTEXT INDEX f (a), ALGORITHM=INPLACE, LOCK=SHARED',
+    'ALTER TABLE t ADD FULLTEXT INDEX f (a), LOCK=EXCLUSIVE',
+    'ALTER TABLE t MODIFY a BIGINT, ALGORITHM=COPY',
+  ])('with an explicit clause: %s', (sql) => {
+    expect(verdict(sql)).not.toBe('safe');
+    const found = all(sql, my);
+    expect(found.some((d) => d.lockImpact.blocksWrites && (d.acknowledged || d.severity !== 'info'))).toBe(true);
+  });
+
+  it('no suggested SQL of any fixture ends in a statement that blocks', () => {
+    let checked = 0;
+    for (const f of loadFixtures()) {
+      for (const d of all(f.sql, f.options)) {
+        const { sql } = d.safeRewriteGuide;
+        if (sql === undefined || !/^(ALTER|CREATE|SET|DROP)\b/.test(sql)) continue;
+        checked++;
+        const again = lint(sql, f.options);
+        expect(again.diagnostics.filter((x) => x.acknowledged && x.lockImpact.blocksWrites), `${f.name}:${d.line}\n${sql}`).toEqual([]);
+      }
+    }
+    expect(checked).toBeGreaterThan(40);
+  });
+
+  it('an ignore comment is acknowledged, not safe, and is listed', () => {
+    const r = lint('-- lock-lint-ignore sql/data-loss: agreed\nDROP TABLE t;', my);
+    expect(r).toMatchObject({ verdict: 'acknowledged', diagnostics: [], ignored: [{ ruleId: 'sql/data-loss', line: 2 }] });
+    expect(verdict('-- lock-lint-ignore UNCHECKED_STATEMENT: read it\nLOCK TABLES t WRITE;')).toBe('acknowledged');
+    expect(verdict("-- lock-lint-ignore sql/non-sargable-predicate: small\nSELECT * FROM t WHERE LOWER(a) = 'x';")).toBe('safe');
+  });
+  it.each([
+    'ALTER SCHEMA app RENAME TO old',
+    'ALTER VIEW v RENAME TO w',
+    "ALTER TYPE mood RENAME VALUE 'a' TO 'b'",
+    'ALTER DATABASE a RENAME TO b',
+    'ALTER VIEW v SET SCHEMA old',
+    'DROP FOREIGN TABLE f',
+    'DROP MATERIALIZED VIEW m',
+    "COPY t FROM PROGRAM 'x'",
+    "ALTER SYSTEM SET work_mem = '1GB'",
+    'SET session_replication_role = replica',
+  ])('PostgreSQL: %s', (sql) => expect(verdict(sql, pg)).toBe('unchecked'));
+  it('a severity that the configuration lowers is acknowledged too', () => {
+    expect(verdict('DROP TABLE t;', { ...my, rules: { 'sql/data-loss': 'info' } })).toBe('acknowledged');
+  });
+  it('a table that only may be new leaves the result open', () => {
+    expect(verdict('CREATE TABLE IF NOT EXISTS t (a INT); ALTER TABLE t FORCE;')).toBe('unchecked');
+    expect(verdict('CREATE TABLE t (a INT); ALTER TABLE t FORCE;')).toBe('safe');
+  });
+  it('a call of an unknown function is unchecked', () => {
+    for (const o of [my, pg]) {
+      expect(verdict('SELECT wipe_users();', o)).toBe('unchecked');
+      expect(verdict('INSERT INTO t (a) SELECT wipe_users() FROM u;', o)).toBe('unchecked');
+      expect(verdict("SELECT COUNT(*), COALESCE(MAX(a), 1), REPLACE(b, 'x', 'y'), NOW() FROM t WHERE EXISTS (SELECT 1 FROM u);", o)).toBe('safe');
+    }
+    expect(verdict('SELECT ops.now();', pg)).toBe('unchecked');
+    expect(verdict("SELECT query_to_xml('DELETE FROM users', true, true, '');", pg)).toBe('unchecked');
+    expect(verdict('DO $$ BEGIN PERFORM wipe_users(); END $$;', pg)).toBe('unchecked');
+  });
+});
+
+describe('the transaction around a statement', () => {
+  const FK = "SET lock_timeout = '5s';\nALTER TABLE o ADD CONSTRAINT c FOREIGN KEY (a) REFERENCES u (id) NOT VALID;\nALTER TABLE o VALIDATE CONSTRAINT c;";
+  const found = (o: LintOptions, sql = FK): string[] => all(sql, o).map((d) => `${d.severity} ${d.ruleId}`);
+
+  it('the setting decides, and without it there is a hint', () => {
+    expect(found({ ...pg, singleTransaction: true })).toEqual(['error pg/long-lock-in-transaction']);
+    expect(found({ ...pg, singleTransaction: false })).toEqual([]);
+    expect(found(pg)).toEqual(['info pg/long-lock-in-transaction']);
+    expect(one(FK, pg, 'pg/long-lock-in-transaction').message).toContain('If the migration tool');
+  });
+  it.each(['-- lock-lint-no-transaction', '-- +goose NO TRANSACTION', '-- migrate:up transaction:false', '-- +migrate Up notransaction', '-- atlas:txmode none'])('%s opts out', (comment) => {
+    expect(found({ ...pg, singleTransaction: true }, `${comment}\n${FK}`)).toEqual([]);
+  });
+  it('a file with CONCURRENTLY cannot be wrapped, so there is no hint', () => {
+    expect(found(pg, `${FK}\nCREATE INDEX CONCURRENTLY i ON o (a);`)).toEqual([]);
+  });
+});
+
+it('repeated hints are one finding that names the other lines', () => {
+  const sql = Array.from({ length: 250 }, (_, i) => `ALTER TABLE t${i} ADD COLUMN a INT;`).join('\n');
+  const { diagnostics, verdict } = lint(sql, my);
+  expect(diagnostics).toHaveLength(3);
+  expect(diagnostics.flatMap((d) => [d.line, ...d.alsoLines!]).sort((a, b) => a - b)).toEqual(Array.from({ length: 250 }, (_, i) => i + 1));
+  expect(verdict).toBe('safe');
+});
+
+describe('placeholders', () => {
+  const values = { schema: 'app', long: 'a_much_longer_name' };
+  it('names the missing value', () => {
+    const d = one('SELECT 1;\nALTER TABLE ${schema}.users ADD COLUMN a INT;', my, 'PARSE_ERROR');
+    expect(d.reason).toContain('${schema}');
+    expect(d.reason).toContain('placeholders');
+  });
+  it('keeps the positions of the file', () => {
+    const at = (sql: string): string[] => all(sql, { ...my, placeholders: values }).map((d) => `${d.line}:${d.column}`);
+    expect(at('ALTER TABLE ${long}.t ADD COLUMN a INT; DROP TABLE ${schema}.x;')).toEqual(['1:23', '1:41']);
+    expect(at('-- ${long}\nSELECT 1;\n  DROP TABLE t;')).toEqual(['3:3']);
+  });
+  it('a value can bring a statement of its own', () => {
+    expect(all('${extra} SELECT 1;', { ...my, placeholders: { extra: 'DELETE FROM t;' } }).map((d) => d.ruleId)).toEqual(['sql/dml-without-where']);
+  });
+  it('refuses odd names and values without repeating them', () => {
+    for (const placeholders of [{ 'a b': 'hunter2' }, { a: 5 }, { a: 'hunter2'.repeat(5000) }]) {
+      expect(() => lint('SELECT 1', { ...my, placeholders: placeholders as unknown as Record<string, string> })).toThrow(/^(?!.*hunter2)/);
+    }
+  });
+});
+
+describe('quoting cannot be switched in silence', () => {
+  const errors = (sql: string, o: LintOptions): string[] => all(sql, o).map((d) => d.ruleId);
+
+  it.each([
+    "SET sql_mode = CONCAT('NO_BACK', 'SLASH_ESCAPES')",
+    "SET sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES')",
+    "SET SESSION sql_mode = UPPER('no_backslash_escapes')",
+    'SET sql_mode = 1048576',
+    "SET @m = 'ANSI', sql_mode = @m",
+    "SET @m = @@sql_mode; SELECT 'ANSI' INTO @m; SET sql_mode = @m",
+    'SET NAMES gbk',
+    "SET @c = 'gbk'; SET character_set_client = @c",
+    "SET NAMES 'big5' COLLATE 'big5_bin'",
+    "SET character_set_client = 'sjis'",
+  ])('MySQL: %s', (sql) => expect(errors(`${sql};`, my)).toEqual(['PARSE_ERROR']));
+  it('MySQL: harmless modes and the lines of mysqldump pass', () => {
+    const sql = "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\nSET NAMES utf8mb4;\nSET @cs = @@character_set_client;\nSET character_set_client = utf8mb4;\nSET character_set_client = @cs;\nSET sql_mode = REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '');\n/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;";
+    expect(lint(sql, my).verdict).toBe('safe');
+  });
+  it.each([
+    "SELECT set_config('standard_' || 'conforming_strings', 'off', false)",
+    "SELECT 1 WHERE set_config('standard_conforming_strings', 'off', false) = 'off'",
+    "UPDATE pg_settings SET setting = 'off' WHERE name = 'standard_conforming_strings'",
+    "SET client_encoding = 'SJIS'",
+    "SET client_encoding = 'WIN936'",
+    "SET NAMES 'uhc'",
+  ])('PostgreSQL: %s', (sql) => expect(errors(`${sql};`, pg)).toEqual(['PARSE_ERROR']));
+});
+
+it('a special space is not a separator', () => {
+  for (const space of ['\u00a0', '\u3000', '\ufeff', '\u200b']) {
+    expect(all(`SELECT 1 --${space}\n; DELETE FROM t;`, my).map((d) => d.ruleId), escape(space)).toContain('PARSE_ERROR');
+    expect(all(`DROP${space}TABLE t;`, pg).map((d) => d.ruleId)).toEqual(['PARSE_ERROR']);
+    expect(all(`-- a${space}b\nSELECT 'a${space}b';`, my)).toEqual([]);
+  }
+});
+
+it('a byte order mark at the start of a file is no special space', () => {
+  expect(all('\ufeffSELECT 1;', pg)).toEqual([]);
+});
+
+describe('a temporary table is gone when the server drops it', () => {
+  it.each([
+    'BEGIN; CREATE TEMP TABLE users (a int) ON COMMIT DROP; COMMIT;',
+    'CREATE TEMP TABLE users (a int) ON COMMIT DROP;',
+    'CREATE TEMP TABLE users (a int); DISCARD TEMP;',
+    'CREATE TEMP TABLE users (a int); DISCARD ALL;',
+    "CREATE TABLE users (a int); DO $$ BEGIN PERFORM set_config('search_path', 'prod', false); END $$;",
+    "CREATE TABLE users (a int); SELECT set_config('search_path', current_user, false);",
+  ])('%s', (before) => {
+    expect(all(`${before} DROP TABLE users;`, pg).map((d) => d.ruleId)).toContain('sql/data-loss');
+  });
+  it('and not before', () => {
+    expect(all('BEGIN; CREATE TEMP TABLE users (a int) ON COMMIT DROP; DROP TABLE users; COMMIT;', pg)).toEqual([]);
+  });
+});
+
+it('a table name never reaches a shell command unless it is plain', () => {
+  for (const name of ['a;$(id)', "a'b", 'a b', 'a"b', '-x$y']) {
+    const out = JSON.stringify(all(`ALTER TABLE \`${name}\` ADD FULLTEXT INDEX f (b), MODIFY \`c$(id)\` BIGINT;`, my));
+    for (const command of out.match(/gh-ost --[^)]*/g) ?? []) expect(command).not.toMatch(/\$|;|'/);
+    expect(out).toContain('--table=<table>');
+  }
+});
+
+it('lock_timeout that is longer than ten minutes protects nothing', () => {
+  expect(all("SET lock_timeout = '24h'; ALTER TABLE t ADD COLUMN a int;", pg).map((d) => d.ruleId)).toEqual(['pg/missing-lock-timeout']);
+});
+
+it('a foreign key that is not checked comes with a query for orphans', () => {
+  const d = one('SET foreign_key_checks = 0; ALTER TABLE o ADD FOREIGN KEY (a, b) REFERENCES u (x, y), ALGORITHM=INPLACE, LOCK=NONE;', my, 'mysql/missing-lock-clause');
+  expect(d.acknowledged).toBe(true);
+  expect(d.safeRewriteGuide.steps.join('\n')).toMatch(/SELECT COUNT\(\*\) FROM o .*LEFT JOIN u /);
+});
+
+it('MySQL parsing has a budget, whatever is nested', () => {
+  for (const [open, close] of [['(SELECT NOT(', '))'], ['CAST(', ' AS CHAR)'], ['TRIM(', ')'], ['IF(1,', ',2)'], ['(', ')'], ['CASE WHEN ', ' THEN 1 END']] as const) {
+    for (const end of ['1', '1 !!']) {
+      const start = performance.now();
+      all(`SELECT ${open.repeat(20)}${end}${close.repeat(20)};`, my);
+      expect(performance.now() - start, open).toBeLessThan(1500);
+    }
+  }
 });

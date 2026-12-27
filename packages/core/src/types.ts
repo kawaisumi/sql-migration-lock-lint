@@ -2,7 +2,15 @@ import type { Token } from './parser/lexer.js';
 
 export type Dialect = 'mysql' | 'postgres';
 export type Severity = 'error' | 'warning' | 'info';
-export type Verdict = 'safe' | 'unchecked' | 'unsafe';
+export type Verdict = (typeof VERDICTS)[number];
+/** From good to bad. */
+export const VERDICTS = ['safe', 'acknowledged', 'unchecked', 'unsafe'] as const;
+
+/** The verdict for several files together. */
+export function worstVerdict(verdicts: Verdict[]): Verdict {
+  return VERDICTS[Math.max(0, ...verdicts.map((v) => VERDICTS.indexOf(v)))]!;
+}
+
 export type LintMode = 'migration' | 'query';
 
 export type LockLevel =
@@ -52,6 +60,17 @@ export interface Diagnostic {
   endColumn: number;
   lockImpact: LockImpact;
   safeRewriteGuide: SafeRewriteGuide;
+  /** The SQL itself says that this effect is accepted. Nothing is left to fix, but a person has to know. */
+  acknowledged?: true;
+  /** Further statements in this file with the same hint. */
+  alsoLines?: number[];
+}
+
+/** A finding that a comment hides. */
+export interface IgnoredFinding {
+  ruleId: string;
+  line: number;
+  message: string;
 }
 
 export interface LintResult {
@@ -60,12 +79,16 @@ export interface LintResult {
   version: string;
   statements: number;
   /**
-   * safe: every statement was checked and nothing blocks or fails.
+   * safe: every statement was checked. Nothing blocks for long, fails or deletes data.
+   * acknowledged: nothing is left to fix, but the SQL accepts an effect that a
+   * person has to know about, with a clause or an ignore comment.
    * unchecked: nothing was found, but a part of the file has no rule.
    * unsafe: at least one error or warning.
    */
   verdict: Verdict;
   diagnostics: Diagnostic[];
+  /** Hidden by ignore comments. */
+  ignored: IgnoredFinding[];
 }
 
 export type RuleSetting = 'off' | Severity | [Severity, Record<string, unknown>];
@@ -75,6 +98,12 @@ export interface LintOptions {
   version?: string;
   mode?: LintMode;
   rules?: Record<string, RuleSetting>;
+  /** The migration tool runs each file in one transaction, although the file does not say BEGIN. PostgreSQL only. Undefined: not known, so problems are hints. */
+  singleTransaction?: boolean;
+  /** Values for ${name}, as Flyway and Liquibase use it. */
+  placeholders?: Record<string, string>;
+  /** The file undoes another one, so deleting and renaming is its purpose. */
+  isDown?: boolean;
   /** Share one instance across the ordered files of a migration directory. */
   history?: import('./history.js').SchemaHistory;
 }
@@ -104,6 +133,13 @@ export interface IndexDef {
   columns: string[];
   /** Has a part that is an expression. */
   functional?: boolean;
+}
+
+export interface ForeignKey {
+  columns: string[];
+  table: string;
+  /** Empty when the statement leaves them out. */
+  references: string[];
 }
 
 export type MysqlDdlClass =
@@ -138,6 +174,8 @@ export type DdlOp = OpBase &
         /** The table may have existed before: IF NOT EXISTS, or created inside a DO block. */
         ifNotExists: boolean;
         temporary?: boolean;
+        /** ON COMMIT DROP. */
+        untilCommit?: boolean;
         /** Undefined when the statement does not list them, for example CREATE TABLE ... AS. */
         columns?: Map<string, ColumnType>;
         indexes?: IndexDef[];
@@ -145,7 +183,10 @@ export type DdlOp = OpBase &
         compressed?: boolean;
       }
     | { op: 'create_domain'; name: string; constrained: boolean }
-    | { op: 'drop_table'; tables: string[] }
+    | { op: 'drop_table'; tables: string[]; temporary?: boolean }
+    | { op: 'truncate'; tables: string[] }
+    /** A database, schema or partition. */
+    | { op: 'drop_data'; what: string; name?: string }
     | { op: 'rename_table'; from: string; to: string }
     | {
         op: 'add_column';
@@ -216,12 +257,12 @@ export type DdlOp = OpBase &
       }
     | { op: 'reindex'; what: string; name: string }
     /** MySQL ALTER action that needs no rule of its own beyond the online-DDL class. */
-    | { op: 'mysql_other'; label: string; class: MysqlDdlClass; index?: IndexDef; dropsIndex?: string; compressed?: boolean }
+    | { op: 'mysql_other'; label: string; class: MysqlDdlClass; index?: IndexDef; dropsIndex?: string; compressed?: boolean; foreignKey?: ForeignKey }
   );
 
 export type QueryFact = OpBase &
   (
-    | { fact: 'dml'; verb: 'UPDATE' | 'DELETE'; table: string; where: 'missing' | 'constant' | 'present' }
+    | { fact: 'dml'; verb: 'UPDATE' | 'DELETE'; table: string; where: 'missing' | 'constant' | 'present'; /** Columns compared with a constant, a list or a range (PostgreSQL). */ bounded?: string[] }
     | { fact: 'function_on_column'; fn: string; column: string; operator: string }
     | { fact: 'leading_wildcard'; column: string; operator: string }
     | {
@@ -243,7 +284,13 @@ export type SessionEffect =
   /** USE, or a new search_path. Undefined: back to the default. */
   | { effect: 'schema'; name: string | undefined; local: boolean }
   | { effect: 'lock_timeout'; enabled: boolean; local: boolean }
-  | { effect: 'foreign_key_checks'; enabled: boolean };
+  | { effect: 'foreign_key_checks'; enabled: boolean }
+  /** DISCARD TEMP or ALL. */
+  | { effect: 'discard'; all: boolean }
+  /** User variables of MySQL. saves: it now holds the sql_mode of the session. */
+  | { effect: 'variable'; name: string; saves: boolean }
+  /** SET sql_mode = @name. Only harmless when the variable holds an earlier sql_mode. */
+  | { effect: 'restore_sql_mode'; name: string; offset: number; reason: string };
 
 export interface MysqlClause {
   algorithm?: 'DEFAULT' | 'INSTANT' | 'INPLACE' | 'COPY';
@@ -271,7 +318,9 @@ export interface Statement {
   facts: QueryFact[];
   session: SessionEffect[];
   /** Existing tables on which the statement takes a blocking lock (PostgreSQL). */
-  locks: { table: string; lock: PgLock; what: string }[];
+  locks: { table: string; lock: PgLock; what: string; offset?: number }[];
+  /** Work whose duration grows with a table (PostgreSQL). UPDATE and DELETE are facts. */
+  long: { offset: number; what: string }[];
   /** Set for MySQL ALTER TABLE, CREATE INDEX, DROP INDEX and OPTIMIZE TABLE. */
   mysqlAlter?: MysqlAlter;
   tokens: Token[];

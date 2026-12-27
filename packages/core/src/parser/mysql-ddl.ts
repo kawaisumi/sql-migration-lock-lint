@@ -1,4 +1,4 @@
-import type { ColumnPosition, ColumnType, DdlOp, IndexDef, IndexKind, MysqlAlter, MysqlClause, MysqlDdlClass, SourceRange, Statement } from '../types.js';
+import type { ColumnPosition, ColumnType, DdlOp, ForeignKey, IndexDef, IndexKind, MysqlAlter, MysqlClause, MysqlDdlClass, SourceRange, Statement } from '../types.js';
 import { Cursor, splitTopLevel } from './cursor.js';
 import type { Token } from './lexer.js';
 
@@ -96,10 +96,10 @@ function parsePrecision(c: Cursor): void {
   c.expect(')');
 }
 
-function parseReferences(c: Cursor): string {
+function parseReferences(c: Cursor): Omit<ForeignKey, 'columns'> {
   c.expect('REFERENCES');
   const table = c.name();
-  if (c.is('(')) c.group();
+  const references = c.is('(') ? columnNames(c.group()) : [];
   if (c.eat('MATCH')) c.next();
   while (c.eat('ON')) {
     if (!c.eat('DELETE')) c.expect('UPDATE');
@@ -107,7 +107,11 @@ function parseReferences(c: Cursor): string {
       c.expect('NO', 'ACTION');
     }
   }
-  return table;
+  return { table, references };
+}
+
+function columnNames(tokens: Token[]): string[] {
+  return splitTopLevel(tokens).map((t) => new Cursor(t, t[0]?.end ?? 0).ident());
 }
 
 function parseColumnDef(c: Cursor): ColumnDef {
@@ -229,6 +233,7 @@ function parseIndexParts(c: Cursor, kind: IndexKind): IndexDef {
 }
 
 interface KeyDef {
+  foreignKey?: ForeignKey;
   label: string;
   class: MysqlDdlClass;
   index?: IndexDef;
@@ -261,10 +266,10 @@ function parseKeyDef(c: Cursor): KeyDef | undefined {
   }
   if (c.eat('FOREIGN', 'KEY')) {
     if (!c.is('(')) c.ident();
-    c.group();
-    parseReferences(c);
+    const columns = columnNames(c.group());
+    const foreignKey = { columns, ...parseReferences(c) };
     // INPLACE only works with foreign_key_checks=OFF.
-    return { label: 'ADD FOREIGN KEY', class: 'copy' };
+    return { label: 'ADD FOREIGN KEY', class: 'copy', foreignKey };
   }
   if (c.is('CHECK')) {
     const enforced = parseCheck(c);
@@ -490,6 +495,7 @@ function parseAction(c: Cursor, table: string, { ops, unchecked }: Ddl): void {
     }
     if (c.eat('PARTITION')) {
       nameList(c);
+      ops.push({ op: 'drop_data', what: 'DROP PARTITION', offset });
       return other('DROP PARTITION', 'metadata-inplace');
     }
     c.eat('COLUMN');
@@ -581,6 +587,7 @@ function parseAction(c: Cursor, table: string, { ops, unchecked }: Ddl): void {
   if (c.eat('REMOVE', 'PARTITIONING')) return other('REMOVE PARTITIONING', 'copy');
   if (c.eat('TRUNCATE', 'PARTITION')) {
     nameList(c);
+    ops.push({ op: 'drop_data', what: 'TRUNCATE PARTITION', offset });
     return other('TRUNCATE PARTITION', 'metadata');
   }
   if (c.is('REORGANIZE', 'PARTITION') || c.is('COALESCE', 'PARTITION') || c.is('REBUILD', 'PARTITION')) {

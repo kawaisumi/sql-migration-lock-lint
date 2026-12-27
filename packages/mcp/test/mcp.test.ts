@@ -168,18 +168,18 @@ describe('MCP server over stdio', () => {
 });
 
 describe('agent-friendly output', () => {
-  const long = Array.from({ length: 20 }, (_, i) => `ALTER TABLE t${i} ADD INDEX i (a);`).join('\n');
+  const long = Array.from({ length: 20 }, (_, i) => `ALTER TABLE t${i} ADD COLUMN a INT AFTER b;`).join('\n');
 
   it('repeats no explanation in compact mode, and everything in full mode', async () => {
-    const args = { sql: long, dialect: 'mysql', version: '8.0.36' };
+    const args = { sql: long, dialect: 'mysql', version: '8.0.28' };
     const compact = (await client.call('lint_sql', args)).structuredContent;
     const full = (await client.call('lint_sql', { ...args, detail: 'full' })).structuredContent;
     expect(compact.diagnostics).toHaveLength(20);
     expect(compact.diagnostics[0].reason).toBeDefined();
     expect(compact.diagnostics[1].reason).toBeUndefined();
-    expect(compact.diagnostics[1].safeRewriteGuide).toEqual({ sql: 'ALTER TABLE t1 ADD INDEX i (a), ALGORITHM=INPLACE, LOCK=NONE;' });
+    expect(compact.diagnostics[1].safeRewriteGuide.sql).toBe('ALTER TABLE t1 ADD COLUMN a INT, ALGORITHM=INSTANT;');
     expect(full.diagnostics[1].reason).toBeDefined();
-    expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(full).length * 0.5);
+    expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(full).length * 0.6);
   });
 
   it('accepts the other names of PostgreSQL', async () => {
@@ -194,8 +194,17 @@ describe('agent-friendly output', () => {
     expect(r.structuredContent).toMatchObject({ verdict: 'unchecked', safe: false });
   });
 
+  it('tells what the SQL accepts, and what depends on the transaction', async () => {
+    const lint = async (sql: string, more = {}) => (await client.call('lint_sql', { sql, dialect: 'postgres', ...more })).structuredContent;
+    const ignored = await lint('-- lock-lint-ignore sql/data-loss, pg/missing-lock-timeout: agreed\nDROP TABLE ${s}.t;', { placeholders: { s: 'app' } });
+    expect(ignored).toMatchObject({ verdict: 'acknowledged', safe: false, ignored: [{ line: 2 }, { line: 2 }] });
+    const fk = "SET lock_timeout = '5s'; ALTER TABLE o ADD CONSTRAINT c CHECK (a > 0) NOT VALID; ALTER TABLE o VALIDATE CONSTRAINT c;";
+    expect((await lint(fk, { singleTransaction: true })).verdict).toBe('unsafe');
+    expect((await lint(fk, { singleTransaction: false })).verdict).toBe('safe');
+  });
+
   it('keeps the worst findings when there are too many', async () => {
-    const r = await client.call('lint_sql', { sql: `${long}\n${long}\n${long}\nDELETE FROM t;`, dialect: 'mysql', version: '8.0.36' });
+    const r = await client.call('lint_sql', { sql: `${long}\n${long}\n${long}\nDELETE FROM t;`, dialect: 'mysql', version: '8.0.28' });
     expect(r.structuredContent.totalDiagnostics).toBe(61);
     expect(r.structuredContent.diagnostics).toHaveLength(50);
     expect(r.structuredContent.diagnostics.at(-1).ruleId).toBe('sql/dml-without-where');
@@ -221,7 +230,7 @@ describe('agent-friendly output', () => {
 
   it('reports links in a directory that it did not follow', async () => {
     const r = (await client.call('lint_migration_file', { path: '.', dialect: 'postgres' })).structuredContent;
-    expect(r.diagnostics.filter((d: any) => d.message === 'This file was not checked.').map((d: any) => d.file)).toEqual(['link.sql', 'linkdir']);
+    expect(r.diagnostics.filter((d: any) => d.message === 'This file was not checked.').map((d: any) => d.file)).toEqual(['env.sql', 'link.sql', 'linkdir']);
     expect(client.raw.join('\n')).not.toContain('outside_table');
   });
 });

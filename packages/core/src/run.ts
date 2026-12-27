@@ -17,7 +17,8 @@ export function lintFiles(files: SourceFile[], options: Omit<LintOptions, 'histo
   const history = new SchemaHistory();
   const results: LintResult[] = [];
   files.forEach((file, i) => {
-    const result = lint(file.sql, { ...options, history: DOWN.test(file.name) ? new SchemaHistory() : history });
+    const isDown = DOWN.test(file.name);
+    const result = lint(file.sql, { ...options, isDown, history: isDown ? new SchemaHistory() : history });
     if (!file.historyOnly) results.push(result);
     onProgress?.(i + 1);
   });

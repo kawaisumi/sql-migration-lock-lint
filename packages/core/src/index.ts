@@ -3,6 +3,9 @@ import type { RuleDoc } from './rules/types.js';
 import type { Dialect, Severity } from './types.js';
 
 export { lint, validateRuleSettings, MAX_INPUT_LENGTH } from './engine.js';
+export { validatePlaceholders } from './placeholders.js';
+export { RUN_SQL } from './sql-text.js';
+export { VERDICTS, worstVerdict } from './types.js';
 export { lintFiles, type SourceFile } from './run.js';
 export { notChecked } from './engine.js';
 export { initialize } from './parser/index.js';
@@ -13,6 +16,7 @@ export type { RuleDoc } from './rules/types.js';
 export type {
   Diagnostic,
   Dialect,
+  IgnoredFinding,
   LintMode,
   LintOptions,
   LintResult,

@@ -3,10 +3,12 @@ import { getAdapter } from './parser/index.js';
 import { SqlParseError } from './parser/error.js';
 import { lex, type RawStatement } from './parser/lexer.js';
 import { classifyMysqlOps, worst } from './mysql-online-ddl.js';
+import { expandPlaceholders, findPlaceholder, validatePlaceholders, type Expanded } from './placeholders.js';
+import { blocksWriters } from './rules/postgres.js';
 import { INVALID_SUPPRESSION, PARSE_ERROR, RULE_IDS, RULES, UNCHECKED_STATEMENT } from './rules/index.js';
-import type { Finding, RuleContext } from './rules/types.js';
+import type { Finding, HeldLock, RuleContext } from './rules/types.js';
 import { collectDirectives } from './suppressions.js';
-import type { Diagnostic, LintOptions, LintResult, LockImpact, RuleSetting, Severity, Statement, Verdict } from './types.js';
+import type { Diagnostic, IgnoredFinding, LintOptions, LintResult, LockImpact, RuleSetting, Severity, Statement, Verdict } from './types.js';
 import { resolveVersion, type Version } from './version.js';
 
 /** Largest input accepted, in UTF-16 code units. */
@@ -20,6 +22,7 @@ const UNKNOWN_IMPACT: LockImpact = {
   summary: 'Not analyzed, so the lock impact is unknown. Do not treat this statement as safe.',
 };
 
+const PERFORMANCE_ONLY = new Set(RULES.filter((r) => r.performanceOnly).map((r) => r.id));
 const FIXED_SEVERITY = new Set(RULES.filter((r) => r.fixedSeverity).map((r) => r.id));
 
 /** Throws on unknown rules or values, so a typo cannot silently disable a check. */
@@ -49,8 +52,8 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-export function lint(sql: string, options: LintOptions): LintResult {
-  if (sql.length > MAX_INPUT_LENGTH) throw new Error(`The input is larger than ${MAX_INPUT_LENGTH} characters.`);
+export function lint(source: string, options: LintOptions): LintResult {
+  if (source.length > MAX_INPUT_LENGTH) throw new Error(`The input is larger than ${MAX_INPUT_LENGTH} characters.`);
   const { dialect } = options;
   const mode = options.mode ?? 'migration';
   const { version, text: versionText } = resolveVersion(dialect, options.version);
@@ -58,7 +61,9 @@ export function lint(sql: string, options: LintOptions): LintResult {
   const history = options.history ?? new SchemaHistory();
   history.startFile(dialect);
   const adapter = getAdapter(dialect);
-  const position = new Positions(sql);
+  const expanded = expandPlaceholders(source, validatePlaceholders(options.placeholders), MAX_INPUT_LENGTH);
+  const { sql } = expanded;
+  const position = new Positions(source, expanded);
 
   const { statements, comments } = lex(sql, dialect, { version, given: options.version !== undefined });
   const { directives, problems } = collectDirectives(comments, (o) => position.lineOf(o), statements);
@@ -78,18 +83,49 @@ export function lint(sql: string, options: LintOptions): LintResult {
   /** Tables created in this file. 'maybe': only if they did not exist before. */
   const newTables = new Map<string, 'new' | 'maybe'>();
   const newIndexes = new Set<string>();
+  /** Columns that this file adds to existing tables. */
+  const newColumns = new Set<string>();
+  const columnKey = (table: string, column: string): string => `${history.resolve(table)}\0${column.toLowerCase()}`;
   const diagnostics: Diagnostic[] = [];
-  const report = (ruleId: string, defaultSeverity: Severity, f: Finding, end: number): void => {
+  const ignored: IgnoredFinding[] = [];
+  const merged = new Map<string, Diagnostic>();
+  let accepted = false;
+  let uncertain = false;
+
+  const report = (ruleId: string, defaultSeverity: Severity, f: Finding, end: number, raw?: RawStatement): void => {
     const setting = settings[ruleId];
     const configured = Array.isArray(setting) ? setting[0] : setting;
     if (configured === 'off') return;
     const mayBeNew = f.table !== undefined && newTables.get(history.resolve(f.table)) === 'maybe';
-    const severity = f.severity ?? defaultSeverity;
+    const own = f.severity ?? defaultSeverity;
+    const natural = mayBeNew && !FIXED_SEVERITY.has(ruleId) ? LOWER[own] : own;
+    const severity = configured ?? natural;
     const start = position.at(f.offset);
+    // Hiding a finding does not remove what it is about.
+    const matters = !PERFORMANCE_ONLY.has(ruleId) && (natural !== 'info' || f.acknowledged === true || ruleId === PARSE_ERROR || ruleId === UNCHECKED_STATEMENT);
+    if (raw && isSuppressed(ruleId, raw, f.offset)) {
+      ignored.push({ ruleId, line: start.line, message: f.message });
+      accepted ||= matters;
+      return;
+    }
+    const acknowledged = f.acknowledged === true || (configured === 'info' && natural !== 'info' && matters);
+    accepted ||= acknowledged;
+    uncertain ||= mayBeNew && own !== 'info' && natural === 'info';
+
+    const key = f.merge === undefined ? undefined : `${ruleId}\0${severity}\0${f.merge}`;
+    const earlier = key === undefined ? undefined : merged.get(key);
+    if (earlier) {
+      const lines = earlier.alsoLines ?? [];
+      if (!earlier.alsoLines) earlier.safeRewriteGuide = { ...earlier.safeRewriteGuide, steps: [...earlier.safeRewriteGuide.steps, 'Do the same on the other lines that this finding names.'] };
+      if (lines.length < MAX_MERGED) {
+        if (start.line !== (lines.at(-1) ?? earlier.line)) earlier.alsoLines = [...lines, start.line];
+        return;
+      }
+    }
     const stop = position.at(Math.max(end, f.offset));
-    diagnostics.push({
+    const diagnostic: Diagnostic = {
       ruleId,
-      severity: configured ?? (mayBeNew && !FIXED_SEVERITY.has(ruleId) ? LOWER[severity] : severity),
+      severity,
       message: f.message,
       reason: mayBeNew ? `${f.reason} ${MAYBE_NEW}` : f.reason,
       line: start.line,
@@ -98,11 +134,15 @@ export function lint(sql: string, options: LintOptions): LintResult {
       endColumn: stop.column,
       lockImpact: f.lockImpact,
       safeRewriteGuide: f.safeRewriteGuide,
-    });
+      ...(acknowledged ? { acknowledged: true } : {}),
+    };
+    diagnostics.push(diagnostic);
+    if (key !== undefined) merged.set(key, diagnostic);
   };
   const parseError = (raw: RawStatement, reason: string, offset: number): void => {
-    if (isSuppressed(PARSE_ERROR, raw, offset)) return;
-    report(PARSE_ERROR, 'error', parseErrorFinding(reason, offset), raw.end);
+    const placeholder = placeholderIn(raw, sql);
+    const finding = parseErrorFinding(placeholder === undefined ? reason : placeholderReason(placeholder), offset);
+    report(PARSE_ERROR, 'error', finding, raw.end, raw);
   };
 
   for (const p of problems) {
@@ -125,20 +165,47 @@ export function lint(sql: string, options: LintOptions): LintResult {
   }
 
   const memos = new Map<string, Map<string, unknown>>();
-  let inTransaction = false;
+  const mayBeWrapped = dialect === 'postgres' && mode === 'migration' && !comments.some((c) => OPTS_OUT.test(c.text));
+  let assumedTransaction = mayBeWrapped && options.singleTransaction === true;
+  // CONCURRENTLY fails in a transaction, so a file with it is not wrapped in one.
+  let maybeTransaction = mayBeWrapped && options.singleTransaction === undefined && !/\bconcurrently\b/i.test(sql);
+  let inTransaction = assumedTransaction;
+  let heldLocks: HeldLock[] = [];
+  let untilCommit: string[] = [];
+  const savedModes = new Set<string>();
   let session: SessionState = { timeout: false, localTimeout: false, schema: undefined };
   let beforeTransaction = session;
   let schemaBeforeLocal: { name: string | undefined } | undefined;
   let foreignKeyChecks = true;
 
-  for (const raw of statements) {
+  const parsed = new Map<number, Statement>();
+  const parse = (index: number): Statement => {
+    const stmt = parsed.get(index) ?? adapter.parse(statements[index]!, sql);
+    parsed.set(index, stmt);
+    return stmt;
+  };
+  const following = (index: number, count: number): Statement[] => {
+    const out: Statement[] = [];
+    for (let i = index + 1; i < statements.length && out.length < count; i++) {
+      if (statements[i]!.error) break;
+      try {
+        out.push(parse(i));
+      } catch {
+        break;
+      }
+    }
+    return out;
+  };
+
+  for (const [index, raw] of statements.entries()) {
     if (raw.error) {
       parseError(raw, `${raw.error.reason} The rest of this statement cannot be analyzed.`, raw.error.offset);
       continue;
     }
     let stmt: Statement;
     try {
-      stmt = adapter.parse(raw, sql);
+      stmt = parse(index);
+      parsed.delete(index);
     } catch (e) {
       // Anything unexpected is reported too: an internal failure must not look like a clean file.
       const known = e instanceof SqlParseError;
@@ -147,7 +214,7 @@ export function lint(sql: string, options: LintOptions): LintResult {
     }
     for (const u of stmt.unanalyzed) parseError(raw, u.reason, u.offset);
     for (const u of stmt.unchecked) {
-      if (!isSuppressed(UNCHECKED_STATEMENT, raw, u.offset)) report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end);
+      report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end, raw);
     }
     const reported = new Set<number>();
 
@@ -165,8 +232,14 @@ export function lint(sql: string, options: LintOptions): LintResult {
         history,
         reported,
         isNewTable: (t) => newTables.get(history.resolve(t)) === 'new',
+        isNewColumn: (t, c) => newColumns.has(columnKey(t, c)),
         isNewIndex: (n) => newIndexes.has(n),
         inTransaction,
+        assumedTransaction,
+        maybeTransaction,
+        heldLocks,
+        following: (count) => following(index, count),
+        isDown: options.isDown === true,
         lockTimeoutSet: session.timeout || (session.localTimeout && (inTransaction || 'maybe')),
         foreignKeyChecks,
         isSuppressed: (offset) => isSuppressed(rule.id, raw, offset),
@@ -182,8 +255,14 @@ export function lint(sql: string, options: LintOptions): LintResult {
       }
       for (const f of findings) {
         reported.add(f.offset);
-        if (!isSuppressed(rule.id, raw, f.offset)) report(rule.id, rule.severity, f, raw.end);
+        report(rule.id, rule.severity, f, raw.end, raw);
       }
+    }
+
+    if ((inTransaction || maybeTransaction) && heldLocks.length < MAX_HELD_LOCKS) {
+      // A lock on a dropped table blocks nobody who still needs the table.
+      const locks = stmt.locks.filter((l) => blocksWriters(l.lock) && l.what !== 'DROP TABLE' && newTables.get(history.resolve(l.table)) !== 'new');
+      if (locks.length > 0) heldLocks = [...heldLocks, ...locks];
     }
 
     const instant = stmt.mysqlAlter !== undefined && usesInstant(stmt, version, history);
@@ -203,7 +282,9 @@ export function lint(sql: string, options: LintOptions): LintResult {
       }
       if (op.op === 'drop_table') for (const t of op.tables) newTables.delete(history.resolve(t));
       history.apply(op);
+      if (op.op === 'add_column' && !newTables.has(history.resolve(op.table))) newColumns.add(columnKey(op.table, op.column));
       if (op.op === 'create_table') {
+        if (op.untilCommit) untilCommit.push(op.table);
         const table = history.resolve(op.table);
         if (!newTables.has(table)) newTables.set(table, op.ifNotExists ? 'maybe' : 'new');
       } else if (op.op === 'create_index' && op.name && newTables.get(history.resolve(op.table)) === 'new') newIndexes.add(op.name);
@@ -218,16 +299,32 @@ export function lint(sql: string, options: LintOptions): LintResult {
     const undo = (state: SessionState): void => {
       // PostgreSQL also takes back the tables of the transaction and everything it set.
       newTables.clear();
+      newColumns.clear();
       history.clear();
       session = state;
       useSchema(state.schema);
     };
+    const dropCommitted = (): void => {
+      if (untilCommit.length === 0) return;
+      for (const t of untilCommit) newTables.delete(history.resolve(t));
+      history.apply({ op: 'drop_table', tables: untilCommit, offset: raw.start });
+      untilCommit = [];
+    };
+    // Outside of a transaction the statement commits by itself.
+    if (!inTransaction) dropCommitted();
     for (const s of stmt.session) {
       if (s.effect === 'begin') {
+        if (!inTransaction) beforeTransaction = session;
         inTransaction = true;
-        beforeTransaction = session;
+        assumedTransaction = false;
+        if (maybeTransaction) heldLocks = [];
+        maybeTransaction = false;
       } else if (s.effect === 'end') {
+        dropCommitted();
         inTransaction = false;
+        assumedTransaction = false;
+        maybeTransaction = false;
+        heldLocks = [];
         if (s.rollback) undo(beforeTransaction);
         else if (schemaBeforeLocal) useSchema(schemaBeforeLocal.name);
         schemaBeforeLocal = undefined;
@@ -238,13 +335,28 @@ export function lint(sql: string, options: LintOptions): LintResult {
         else schemaBeforeLocal = undefined;
         useSchema(s.name);
       } else if (s.effect === 'foreign_key_checks') foreignKeyChecks = s.enabled;
+      else if (s.effect === 'discard') {
+        history.dropTemporary();
+        untilCommit = [];
+        if (s.all) {
+          session = { timeout: false, localTimeout: false, schema: undefined };
+          useSchema(undefined);
+        }
+      } else if (s.effect === 'variable') {
+        // The name can be written with escapes, which are not resolved here.
+        if (s.name.includes('\\')) savedModes.clear();
+        else if (s.saves) savedModes.add(s.name);
+        else savedModes.delete(s.name);
+      } else if (s.effect === 'restore_sql_mode') {
+        if (!savedModes.has(s.name)) parseError(raw, s.reason, s.offset);
+      }
       else if (s.local) session = { ...session, localTimeout: s.enabled };
       else session = { ...session, timeout: s.enabled, localTimeout: s.enabled && session.localTimeout };
     }
   }
 
   diagnostics.sort((a, b) => a.line - b.line || a.column - b.column || a.ruleId.localeCompare(b.ruleId));
-  return { dialect, version: versionText, statements: statements.length, verdict: verdictOf(diagnostics), diagnostics };
+  return { dialect, version: versionText, statements: statements.length, verdict: verdictOf(diagnostics, accepted, uncertain), diagnostics, ignored };
 }
 
 interface SessionState {
@@ -257,10 +369,34 @@ const LOWER = { error: 'warning', warning: 'info', info: 'info' } as const;
 const MAYBE_NEW =
   'Lowered by one level, because this file creates the table if it does not exist yet. If it does exist, the finding applies in full.';
 
-function verdictOf(diagnostics: Diagnostic[]): Verdict {
+/** Longer lists help nobody, so the next finding starts a new one. */
+const MAX_MERGED = 100;
+const MAX_HELD_LOCKS = 1000;
+/** Comments with which migration tools run a file outside of a transaction. */
+const OPTS_OUT =
+  /^\s*(?:lock-lint-no-transaction\b|\+goose\s+NO\s+TRANSACTION\b|migrate:up\b.*\btransaction:\s*false\b|\+migrate\s+Up\b.*\bnotransaction\b|atlas:txmode\s+none\b)/i;
+
+/** accepted: hidden or lowered by a person. uncertain: lowered, because the table may be new. */
+function verdictOf(diagnostics: Diagnostic[], accepted: boolean, uncertain: boolean): Verdict {
   if (diagnostics.some((d) => d.severity !== 'info' || d.ruleId === PARSE_ERROR)) return 'unsafe';
-  return diagnostics.some((d) => d.ruleId === UNCHECKED_STATEMENT) ? 'unchecked' : 'safe';
+  if (uncertain || diagnostics.some((d) => d.ruleId === UNCHECKED_STATEMENT)) return 'unchecked';
+  return accepted ? 'acknowledged' : 'safe';
 }
+
+/** ${name} outside of strings. */
+function placeholderIn(raw: RawStatement, sql: string): string | undefined {
+  let from = raw.start;
+  let text = '';
+  for (const t of raw.tokens) {
+    if (t.type !== 'string') continue;
+    text += `${sql.slice(from, t.start)} `;
+    from = t.end;
+  }
+  return findPlaceholder(text + sql.slice(from, raw.error ? Math.min(raw.end, raw.error.offset + 200) : raw.end));
+}
+
+const placeholderReason = (name: string): string =>
+  `The value of ${name} is not known. Set it under "placeholders" in .locklintrc.json, or pass --placeholder name=value.`;
 
 function usesInstant(stmt: Statement, version: Version, history: SchemaHistory): boolean {
   const { table, clause } = stmt.mysqlAlter!;
@@ -318,12 +454,17 @@ function parseErrorFinding(reason: string, offset: number): Finding {
 class Positions {
   private readonly starts: number[] = [0];
 
-  constructor(sql: string) {
+  /** expanded: maps offsets of the text that was linted back to sql. */
+  constructor(
+    sql: string,
+    private readonly expanded: Expanded,
+  ) {
     for (let i = sql.indexOf('\n'); i !== -1; i = sql.indexOf('\n', i + 1)) this.starts.push(i + 1);
   }
 
   /** 0-based line. */
-  lineOf(offset: number): number {
+  lineOf(linted: number): number {
+    const offset = this.expanded.original(linted);
     let low = 0;
     let high = this.starts.length - 1;
     while (low < high) {
@@ -336,6 +477,6 @@ class Positions {
 
   at(offset: number): { line: number; column: number } {
     const line = this.lineOf(offset);
-    return { line: line + 1, column: offset - this.starts[line]! + 1 };
+    return { line: line + 1, column: this.expanded.original(offset) - this.starts[line]! + 1 };
   }
 }

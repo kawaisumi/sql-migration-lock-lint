@@ -34,7 +34,10 @@ export const MAX_NESTING = 200;
 
 const WORD_START = /[A-Za-z_\u0080-\uffff]/;
 const WORD = /[A-Za-z0-9_$\u0080-\uffff]/;
-const SPACE = /[\s\u00a0\ufeff]/;
+/** Only these separate tokens on the server. A non-breaking space is a letter there. */
+const SPACE = /[ \t-\r]/;
+const FALSE_SPACE = /[\s\u200b]/;
+const trim = (text: string): string => text.replace(/^[ \t-\r]+|[ \t-\r]+$/g, '');
 
 /** Decides which MySQL version comments run. */
 export interface Server {
@@ -58,7 +61,7 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
   let delimiter = ';';
   let error: RawStatement['error'];
   let inExecutableComment = false;
-  let i = 0;
+  let i = sql.startsWith('\ufeff') ? 1 : 0;
   const n = sql.length;
 
   const flush = (): void => {
@@ -103,11 +106,11 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
       continue;
     }
 
-    // Line comments. MySQL needs whitespace after "--".
+    // Line comments. MySQL needs a space or control character after "--".
     const dashes = c === '-' && next === '-';
     const breakpoint = dashes && sql.startsWith('--> statement-breakpoint', i);
     if (
-      (dashes && (!mysql || breakpoint || i + 2 >= n || /[\s\u0000-\u001f]/.test(sql[i + 2]!))) ||
+      (dashes && (!mysql || breakpoint || i + 2 >= n || /[\u0000-\u0020\u007f]/.test(sql[i + 2]!))) ||
       (mysql && c === '#')
     ) {
       // PostgreSQL also ends a comment at a bare carriage return. MySQL does not.
@@ -211,7 +214,7 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
       if (mysql && word === 'DELIMITER' && tokens.length === 0) {
         let eol = sql.indexOf('\n', end);
         if (eol === -1) eol = n;
-        const value = sql.slice(end, eol).trim();
+        const value = trim(sql.slice(end, eol));
         if (value) {
           delimiter = value;
           i = eol;
@@ -222,6 +225,9 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
         if (word === 'ATOMIC' && tokens[tokens.length - 1]?.text === 'BEGIN') atomicDepth = 1;
         else if (atomicDepth > 0 && word === 'CASE') atomicDepth++;
         else if (atomicDepth > 0 && word === 'END') atomicDepth--;
+      }
+      if (FALSE_SPACE.test(word)) {
+        fail(i, 'This statement contains a non-breaking or other special space outside of quotes. The server reads it as a part of the name. Replace it with a normal space.');
       }
       push('word', i, end);
       i = end;

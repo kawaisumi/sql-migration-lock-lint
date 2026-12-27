@@ -1,5 +1,5 @@
 import type { ColumnType, DdlOp, LockImpact, SafeRewriteGuide, SourceRange, Statement } from '../types.js';
-import { article, displayName, HIDDEN_STATEMENT, quoteName, renderTokens, renderType, tokensIn } from '../sql-text.js';
+import { article, displayName, HIDDEN_STATEMENT, quoteName, RUN_SQL, renderTokens, renderType, tokensIn } from '../sql-text.js';
 import type { Finding, Rule, RuleContext } from './types.js';
 
 const EXPLICIT_LOCKING = 'https://www.postgresql.org/docs/current/explicit-locking.html';
@@ -85,8 +85,8 @@ export const requireConcurrentIndex: Rule = {
         safeRewriteGuide: {
           summary: 'Move the statement out of the transaction, into its own migration file.',
           steps: [
-            n.insideBlock ? 'Write it as a plain statement outside of DO.' : 'Remove BEGIN and COMMIT around it, or move it to a file without them.',
-            'Turn off the transaction that the migration tool opens for this file.',
+            n.insideBlock ? 'Write it as a plain statement outside of DO.' : ctx.assumedTransaction ? 'Move it into a file of its own.' : 'Remove BEGIN and COMMIT around it, or move it to a file without them.',
+            'Turn off the transaction that the migration tool opens for this file. If the tool has no comment for that, add: -- lock-lint-no-transaction',
           ],
         },
       });
@@ -116,7 +116,7 @@ function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transaction
         },
         safeRewriteGuide: {
           summary: 'Build the index with CONCURRENTLY, in its own migration file.',
-          steps: [rest ? 'Run the statement in sql.' : `Write CREATE INDEX CONCURRENTLY instead of CREATE INDEX in ${HIDDEN_STATEMENT}.`, transactionNote, retry],
+          steps: [rest ? RUN_SQL : `Write CREATE INDEX CONCURRENTLY instead of CREATE INDEX in ${HIDDEN_STATEMENT}.`, transactionNote, retry],
           ...(rest ? { sql: `${head} CONCURRENTLY ${rest};` } : {}),
         },
       },
@@ -244,10 +244,10 @@ export const missingLockTimeout: Rule = {
       (l) => (l.lock === 'ACCESS EXCLUSIVE' || l.lock === 'SHARE ROW EXCLUSIVE') && !ctx.isNewTable(l.table),
     );
     const first = blocking.find((l) => l.lock === 'ACCESS EXCLUSIVE') ?? blocking[0];
-    if (!first || ctx.isSuppressed(stmt.offset)) return [];
+    if (!first) return [];
     // One SET fixes the whole file, so one finding is enough.
     if (ctx.memo.has('reported')) return [];
-    ctx.memo.set('reported', true);
+    if (!ctx.isSuppressed(stmt.offset)) ctx.memo.set('reported', true);
     const exclusive = first.lock === 'ACCESS EXCLUSIVE';
     return [
       {
@@ -568,7 +568,7 @@ function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
       return {
         summary: 'Add the column without a default, set the default for new rows, then fill the old rows in batches.',
         steps: [
-          value ? 'Run the statements in sql.' : `Add ${column} without DEFAULT, then set the default with ALTER COLUMN ${column} SET DEFAULT <your default>.`,
+          value ? RUN_SQL : `Add ${column} without DEFAULT, then set the default with ALTER COLUMN ${column} SET DEFAULT <your default>.`,
           ...backfill,
           ...(op.kind === 'unknown-default'
             ? ['If the function is STABLE or IMMUTABLE, keep the statement and add: -- lock-lint-ignore pg/table-rewrite: <function> is stable']
@@ -582,7 +582,7 @@ function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
       const sequence = objectName(op.table, op.column ?? '', '_seq');
       return {
         summary: 'Add a plain integer column, attach a sequence for new rows, then number the old rows in batches.',
-        steps: ['Run the statements in sql.', ...backfill],
+        steps: [RUN_SQL, ...backfill],
         sql: [
           TIMEOUT,
           add(integer),
@@ -693,3 +693,75 @@ export const constraintWithoutNotValid: Rule = {
     });
   },
 };
+
+// ------------------------------------------------------------------ 18
+
+export const longLockInTransaction: Rule = {
+  id: 'pg/long-lock-in-transaction',
+  dialects: ['postgres'],
+  severity: 'error',
+  docs: {
+    postgres: {
+      title: 'A lock is held while slow work runs in the same transaction',
+      why: 'PostgreSQL keeps every lock until COMMIT. An ALTER TABLE that is instant on its own then blocks the table for as long as the statements after it take. This undoes the benefit of NOT VALID followed by VALIDATE CONSTRAINT.',
+      versionNotes: [
+        'Applies to every supported release.',
+        'Many migration tools wrap each file in a transaction without writing BEGIN. Set "singleTransaction": true in .locklintrc.json, or --single-transaction, so that this is taken into account.',
+        'A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by: -- lock-lint-no-transaction',
+        'A DO block is always one transaction.',
+      ],
+      unsafe: "SET lock_timeout = '5s';\nBEGIN;\nALTER TABLE orders ADD COLUMN total int;\nUPDATE orders SET total = price * amount WHERE total IS NULL;\nCOMMIT;",
+      safe: "SET lock_timeout = '5s';\nBEGIN;\nALTER TABLE orders ADD COLUMN total int;\nCOMMIT;\nUPDATE orders SET total = price * amount WHERE id BETWEEN 1 AND 10000;",
+      references: [EXPLICIT_LOCKING],
+    },
+  },
+  check(stmt, ctx) {
+    const slow = [
+      ...stmt.long.map((l) => ({ ...l, certain: l.what === 'VALIDATE CONSTRAINT' })),
+      ...stmt.facts.flatMap((f) => {
+        if (f.fact !== 'dml') return [];
+        const isKey = (c: string): boolean => ctx.history.isPrimaryKey(f.table, c) ?? c.toLowerCase() === 'id';
+        if (f.where === 'present' && f.bounded?.some(isKey)) return [];
+        return [{ offset: f.offset, what: f.verb, certain: f.where !== 'present' }];
+      }),
+    ].sort((a, b) => a.offset - b.offset);
+    return slow.flatMap((s): Finding[] => {
+      // Locks taken earlier in the same statement: other actions of this ALTER TABLE, or a DO block.
+      const own = stmt.locks.filter((l) => (l.offset ?? 0) < s.offset && blocksWriters(l.lock) && l.what !== 'DROP TABLE' && !ctx.isNewTable(l.table));
+      const held = [...ctx.heldLocks, ...own];
+      const worst = held.find((l) => l.lock === 'ACCESS EXCLUSIVE') ?? held[0];
+      if (!worst) return [];
+      const exclusive = worst.lock === 'ACCESS EXCLUSIVE';
+      const level = worst.lock as LockImpact['level'];
+      const maybe = ctx.maybeTransaction && own.length === 0;
+      const message = `${s.what} runs while ${worst.what} still holds its lock on ${displayName(worst.table)}.`;
+      return [
+        {
+          offset: s.offset,
+          severity: maybe ? 'info' : s.certain ? 'error' : 'warning',
+          merge: `${worst.table}\0${worst.lock}`,
+          message: maybe ? `If the migration tool runs this file in one transaction: ${message}` : message,
+          reason: maybe
+            ? `PostgreSQL keeps ${article(worst.lock)} lock until COMMIT. Most migration tools open a transaction for each file. Set singleTransaction to true or false to get a definite answer.`
+            : `All of it is one transaction${ctx.assumedTransaction && own.length === 0 ? ' (singleTransaction is set)' : ''}, and PostgreSQL keeps ${article(worst.lock)} lock until COMMIT.`,
+          lockImpact: {
+            level,
+            blocksReads: exclusive,
+            blocksWrites: true,
+            tableRewrite: false,
+            summary: `${worst.lock} lock for as long as the transaction runs: ${exclusive ? 'reads and writes' : 'writes'} wait.`,
+          },
+          safeRewriteGuide: {
+            summary: 'Commit after the change that takes the lock, and run the slow part in a transaction of its own.',
+            steps: [
+              ctx.assumedTransaction || maybe ? `Move ${s.what} into the next migration file.` : `Put COMMIT before ${s.what}, or move it into the next migration file.`,
+              ...(s.what === 'VALIDATE CONSTRAINT' ? [] : ['Process large tables in primary-key ranges, and commit after each one.']),
+            ],
+          },
+        },
+      ];
+    });
+  },
+};
+
+export const blocksWriters = (lock: string): boolean => lock === 'ACCESS EXCLUSIVE' || lock === 'SHARE ROW EXCLUSIVE' || lock === 'SHARE';

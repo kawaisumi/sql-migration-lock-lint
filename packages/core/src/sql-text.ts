@@ -115,11 +115,11 @@ export function withClause(stmt: Statement, clause: string, skip: SourceRange[] 
     (alter.clause.algorithm || alter.clause.lock ? 'replace its ALGORITHM / LOCK clause with' : 'add this clause at the end:') +
     ` ${written}. ${NOT_REPEATED}.`;
   if (alter.style === 'optimize') {
-    return { sql: `ALTER TABLE ${quoteName(alter.table, 'mysql')} ENGINE=InnoDB, ${clause};`, step: 'Run the statement in sql.' };
+    return { sql: `ALTER TABLE ${quoteName(alter.table, 'mysql')} ENGINE=InnoDB, ${clause};`, step: RUN_SQL };
   }
   const head = alter.parts.length > 50 ? undefined : renderTokens(tokensIn(stmt.tokens, alter.head));
   if (head === undefined) return { step };
-  if (alter.style === 'index') return { sql: `${head} ${written};`, step: 'Run the statement in sql.' };
+  if (alter.style === 'index') return { sql: `${head} ${written};`, step: RUN_SQL };
   const parts = alter.parts.map((p) => renderTokens(tokensIn(stmt.tokens, p), skip));
   const body = parts.join(', ');
   if (parts.includes(undefined) || body.length > MAX_SQL) return { step };
@@ -127,8 +127,11 @@ export function withClause(stmt: Statement, clause: string, skip: SourceRange[] 
   const sql = /\bPARTITION(?:S|ING)?\b/i.test(body)
     ? `${head} ${clause}${/^(?:PARTITION|REMOVE)\b/i.test(body) ? '' : ','} ${body};`
     : `${head} ${body}, ${clause};`;
-  return { sql, step: 'Run the statement in sql.' };
+  return { sql, step: RUN_SQL };
 }
+
+/** Says nothing that the presence of sql does not say, so the CLI leaves it out. */
+export const RUN_SQL = 'Run the statement in sql.';
 
 /** For steps: the statement itself when it can be shown, or how to refer to it. */
 export const HIDDEN_STATEMENT = 'your statement (not repeated here, because it holds text values or is too long)';

@@ -1,7 +1,7 @@
 -- test: dialect=mysql version=8.0.36
 SET SESSION lock_wait_timeout = 5;
 ALTER TABLE orders MODIFY COLUMN amount BIGINT NOT NULL; -- expect: mysql/unsafe-column-type-change
-ALTER TABLE users CHANGE COLUMN name full_name VARCHAR(255) CHARACTER SET utf8mb4, ALGORITHM=COPY; -- expect: mysql/unsafe-column-type-change
+ALTER TABLE users CHANGE COLUMN name full_name VARCHAR(255) CHARACTER SET utf8mb4, ALGORITHM=COPY; -- expect: mysql/unsafe-column-type-change, sql/breaking-rename
 ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; -- expect: mysql/unsafe-column-type-change
 ALTER TABLE users
   ADD INDEX idx_a (a),

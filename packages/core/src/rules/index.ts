@@ -3,11 +3,13 @@ import { addColumnPositionLock, dropColumnRebuild, instantDdlBug, missingLockCla
 import {
   alterColumnTypeRewrite,
   constraintWithoutNotValid,
+  longLockInTransaction,
   missingLockTimeout,
   notNullWithoutNotValid,
   requireConcurrentIndex,
   tableRewrite,
 } from './postgres.js';
+import { breakingRename, dataLoss } from './schema.js';
 import type { Rule } from './types.js';
 
 export const RULES: readonly Rule[] = [
@@ -23,6 +25,10 @@ export const RULES: readonly Rule[] = [
   alterColumnTypeRewrite,
   tableRewrite,
   constraintWithoutNotValid,
+  longLockInTransaction,
+  // After the lock rules, which skip what others reported.
+  dataLoss,
+  breakingRename,
   dmlWithoutWhere,
   nonSargablePredicate,
   leadingWildcardLike,

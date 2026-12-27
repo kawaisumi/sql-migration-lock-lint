@@ -103,6 +103,7 @@ function sargableGuide(fn: string, column: string, dialect: Dialect): SafeRewrit
 
 export const nonSargablePredicate: Rule = {
   id: 'sql/non-sargable-predicate',
+  performanceOnly: true,
   dialects: BOTH,
   severity: 'warning',
   docs: same({
@@ -136,6 +137,7 @@ export const nonSargablePredicate: Rule = {
 
 export const leadingWildcardLike: Rule = {
   id: 'sql/leading-wildcard-like',
+  performanceOnly: true,
   dialects: BOTH,
   severity: 'warning',
   docs: {
@@ -191,6 +193,7 @@ export const DEFAULT_MAX_OFFSET = 10_000;
 
 export const limitWithoutOrderBy: Rule = {
   id: 'sql/limit-without-order-by',
+  performanceOnly: true,
   dialects: BOTH,
   severity: 'warning',
   docs: same({

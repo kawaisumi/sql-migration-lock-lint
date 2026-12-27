@@ -69,7 +69,7 @@ describe('safeRewriteGuide', () => {
         if (sql === undefined || d.ruleId === 'INVALID_SUPPRESSION') continue;
         const fragment = !/^(ALTER|CREATE|DROP|SET|UPDATE|DELETE|DO|BEGIN|REINDEX|VACUUM|REFRESH)\b/.test(sql);
         const text = fragment ? `SELECT * FROM t ${sql.startsWith('WHERE') ? '' : 'WHERE '}${sql};` : sql;
-        const again = lint(text, f.options).diagnostics.filter((x) => x.ruleId === d.ruleId || x.ruleId === 'PARSE_ERROR');
+        const again = lint(text, f.options).diagnostics.filter((x) => (x.ruleId === d.ruleId && !x.acknowledged) || x.ruleId === 'PARSE_ERROR');
         expect(again, `${f.name}:${d.line} ${d.ruleId}\n${text}`).toEqual([]);
         checked++;
       }
@@ -96,7 +96,7 @@ describe('configuration', () => {
   const pg: LintOptions = { dialect: 'postgres', version: '15' };
   const sql = 'CREATE INDEX i ON t (a); DELETE FROM t;';
   it('switches off one rule only', () => {
-    expect(ids(sql, { ...pg, rules: { 'pg/require-concurrent-index': 'off' } })).toEqual(['sql/dml-without-where']);
+    expect(ids(sql, { ...pg, singleTransaction: false, rules: { 'pg/require-concurrent-index': 'off' } })).toEqual(['sql/dml-without-where']);
   });
   it('changes the severity', () => {
     const d = lint(sql, { ...pg, rules: { 'pg/require-concurrent-index': 'info' } }).diagnostics[0]!;

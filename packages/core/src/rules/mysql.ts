@@ -1,6 +1,6 @@
 import type { DdlOp, LockImpact, MysqlDdlClass, SafeRewriteGuide, Statement } from '../types.js';
 import { blocksWrites, classifyMysqlOp, classifyMysqlOps, rowVersionLimit, worst } from '../mysql-online-ddl.js';
-import { displayName, quoteName, renderType, withClause } from '../sql-text.js';
+import { displayName, quoteName, renderType, RUN_SQL, withClause } from '../sql-text.js';
 import { atLeast } from '../version.js';
 import type { Finding, Rule, RuleContext } from './types.js';
 
@@ -55,8 +55,13 @@ function bestAddColumnClause(ctx: RuleContext): string {
   return atLeast(ctx.version, 8, 0, 12) && !hasInstantBug(ctx) ? 'ALGORITHM=INSTANT' : INPLACE;
 }
 
+/** For a shell, so a name that is not plain is left out instead of being quoted. */
 function ghOst(table: string, alter: string): string {
-  return `gh-ost --table=${quoteName(table, 'mysql').replaceAll('`', '')} --alter="${alter}" (or pt-online-schema-change with the same --alter)`;
+  const plainName = quoteName(table, 'mysql').replaceAll('`', '');
+  if (!/^[A-Za-z0-9_.]+$/.test(plainName) || !/^[A-Za-z0-9_ .,()<>]+$/.test(alter)) {
+    return 'gh-ost --table=<table> --alter="<the same change>" (or pt-online-schema-change with the same --alter)';
+  }
+  return `gh-ost --table=${plainName} --alter="${alter}" (or pt-online-schema-change with the same --alter)`;
 }
 
 /** Steps and SQL for the same statement with another ALGORITHM / LOCK clause. */
@@ -80,7 +85,7 @@ function expandContract(op: ChangeType, ctx: RuleContext): SafeRewriteGuide {
   const table = quoteName(op.table, 'mysql');
   const column = quoteName(op.column, 'mysql');
   const finalName = op.newName ?? op.column;
-  const tool = `${ghOst(op.table, `MODIFY ${column} <new definition>`)}. It copies the table in the background, keeps writes in sync and rebuilds keys and defaults.`;
+  const tool = `${ghOst(op.table, `MODIFY ${column.replaceAll('`', '')} <new definition>`)}. It copies the table in the background, keeps writes in sync and rebuilds keys and defaults.`;
   const known = ctx.history.columnType(op.table, op.column);
   const primary = ctx.history.isPrimaryKey(op.table, op.column) ?? op.column.toLowerCase() === 'id';
   const keys = 'Foreign keys that point to this column must get the same type in the same maintenance step.';
@@ -183,12 +188,11 @@ export const unsafeColumnTypeChange: Rule = {
             : 'Converting a character set rewrites every text value, which InnoDB only supports with ALGORITHM=COPY.',
           lockImpact: guarded ? REJECTED_IMPACT : COPY_IMPACT,
           safeRewriteGuide: {
-            summary: 'Convert existing data with an online schema change tool. Only change the default for new columns in the migration.',
+            summary: 'Convert existing data with an online schema change tool. No plain ALTER TABLE does this without blocking writes.',
             steps: [
-              'Run the statement in sql. It changes the table default, which is metadata only.',
-              `Convert existing columns with ${ghOst(op.table, `CONVERT TO CHARACTER SET ${charset}`)}.`,
+              `Convert the table with ${ghOst(op.table, `CONVERT TO CHARACTER SET ${charset}`)}.`,
+              `Until then, this gives new columns the right default, and leaves every existing column as it is: ALTER TABLE ${quoteName(op.table, 'mysql')} DEFAULT CHARACTER SET ${charset}, ${INPLACE};`,
             ],
-            sql: `ALTER TABLE ${quoteName(op.table, 'mysql')} DEFAULT CHARACTER SET ${charset}, ${INPLACE};`,
           },
         });
         continue;
@@ -476,12 +480,12 @@ export const missingLockClause: Rule = {
       return [
         {
           ...find('error', `RENAME TO cannot be combined with LOCK=${lock}.`, 'MySQL rejects this combination with error 1845. The rename only needs a short metadata lock.', REJECTED_IMPACT)[0]!,
-          safeRewriteGuide: { summary: 'Leave out the ALGORITHM and LOCK clauses.', steps: ['Run the statement in sql.'], sql },
+          safeRewriteGuide: { summary: 'Leave out the ALGORITHM and LOCK clauses.', steps: [RUN_SQL], sql },
         },
       ];
     }
     if (algorithm === 'INSTANT') {
-      const truncates = stmt.ops.every((op) => op.op === 'mysql_other' && op.label === 'TRUNCATE PARTITION');
+      const truncates = stmt.ops.every((op) => op.op === 'drop_data' || (op.op === 'mysql_other' && op.label === 'TRUNCATE PARTITION'));
       if (lock && lock !== 'DEFAULT' && !truncates) {
         return find(
           'error',
@@ -500,12 +504,22 @@ export const missingLockClause: Rule = {
     }
     if (cls === 'metadata' || cls === 'metadata-inplace') return [];
 
+    const unverified = stmt.ops.some((op) => op.op === 'mysql_other' && op.foreignKey) && !ctx.foreignKeyChecks;
     const blocks = blocksWrites(cls);
     const blockingImpact: LockImpact = {
       ...COPY_IMPACT,
       tableRewrite: cls === 'copy' ? true : 'possible',
       summary: `MySQL uses ${BLOCKING_LABEL[cls] ?? 'a lock that blocks writes'}.`,
     };
+    if (unverified && !blocks) {
+      return [
+        {
+          ...find('info', `The new foreign key on ${table} is not checked against existing rows.`, 'foreign_key_checks is OFF, so MySQL accepts rows that point to nothing, now and later.', { ...FALLBACK_IMPACT, summary: 'Online with ALGORITHM=INPLACE, LOCK=NONE. The risk is wrong data, not a lock.' })[0]!,
+          acknowledged: true,
+          safeRewriteGuide: { summary: 'Look for orphaned rows before and after the migration.', steps: orphanSteps(stmt) },
+        },
+      ];
+    }
     if (lock === 'NONE' || (algorithm === 'INPLACE' && cls === 'copy')) {
       if (!blocks || stmt.ops.some((op) => ctx.reported.has(op.offset))) return [];
       return find(
@@ -517,7 +531,18 @@ export const missingLockClause: Rule = {
     }
     const asksForLock = lock === 'SHARED' || lock === 'EXCLUSIVE' || algorithm === 'COPY';
     // A write lock that cannot be avoided and is spelled out is not a silent fallback.
-    if (blocks && asksForLock) return [];
+    if (blocks && asksForLock) {
+      return [
+        {
+          ...find('info', `${what} on ${table} blocks writes until it finishes, and its clause accepts that.`, 'MySQL cannot make this change online. The clause documents the lock, but does not make it shorter.', blockingImpact)[0]!,
+          acknowledged: true,
+          safeRewriteGuide: {
+            summary: 'Nothing is left to change here. A person has to agree to the write lock and pick the time.',
+            steps: ['Run it in a maintenance window, or on a small table.', 'On a large table use gh-ost or pt-online-schema-change instead.'],
+          },
+        },
+      ];
+    }
     if (asksForLock) {
       return find(
         'error',
@@ -550,7 +575,7 @@ export const missingLockClause: Rule = {
         UNKNOWN_FALLBACK_IMPACT,
       );
     }
-    return find(
+    const [hint] = find(
       'info',
       `${what} on ${table} has no clause that guarantees an online change.`,
       algorithm === 'INPLACE'
@@ -558,6 +583,7 @@ export const missingLockClause: Rule = {
         : 'The change is online on this version. A clause makes MySQL fail instead of locking the table if that is not true for this table.',
       FALLBACK_IMPACT,
     );
+    return [{ ...hint!, merge: hint!.safeRewriteGuide.summary }];
   },
 };
 
@@ -589,6 +615,22 @@ function rebuildReason(table: string, ctx: RuleContext): string | undefined {
   return info?.compressed ? 'INSTANT is not available for ROW_FORMAT=COMPRESSED, so MySQL rebuilds the table.' : undefined;
 }
 
+/** MySQL does not validate existing rows while foreign_key_checks is OFF. */
+function orphanSteps(stmt: Statement): string[] {
+  const child = quoteName(stmt.mysqlAlter!.table, 'mysql');
+  return stmt.ops.flatMap((op) => {
+    if (op.op !== 'mysql_other' || !op.foreignKey) return [];
+    const { columns, table, references } = op.foreignKey;
+    const mine = columns.map((c) => `c.${quoteName(c, 'mysql')}`);
+    const theirs = columns.map((c, i) => `p.${quoteName(references[i] ?? c, 'mysql')}`);
+    const on = mine.map((c, i) => `${c} = ${theirs[i]}`).join(' AND ');
+    const filled = mine.map((c) => `${c} IS NOT NULL`).join(' AND ');
+    return [
+      `Find orphaned rows first, because MySQL does not validate existing rows in this mode. This has to return 0: SELECT COUNT(*) FROM ${child} c LEFT JOIN ${quoteName(table, 'mysql')} p ON ${on} WHERE ${filled} AND ${theirs[0]} IS NULL;`,
+    ];
+  });
+}
+
 function clauseFix(stmt: Statement, ctx: RuleContext, cls: MysqlDdlClass): SafeRewriteGuide {
   const { table } = stmt.mysqlAlter!;
   const has = (label: string): boolean => stmt.ops.some((op) => op.op === 'mysql_other' && op.label === label);
@@ -598,7 +640,7 @@ function clauseFix(stmt: Statement, ctx: RuleContext, cls: MysqlDdlClass): SafeR
     return {
       summary: 'Add the foreign key INPLACE with foreign_key_checks off, after checking the data yourself.',
       steps: [
-        'Find orphaned rows first, because MySQL does not validate existing rows in this mode.',
+        ...orphanSteps(stmt),
         ...(sql ? ['Run the statements in sql in one session.'] : [`In one session: ${checks('OFF')}`, step, `Then: ${checks('ON')}`]),
       ],
       ...(sql ? { sql: `${checks('OFF')}\n${sql}\n${checks('ON')}` } : {}),
@@ -614,17 +656,15 @@ function clauseFix(stmt: Statement, ctx: RuleContext, cls: MysqlDdlClass): SafeR
         ...(expression
           ? ['ADD COLUMN without DEFAULT is INSTANT. ALTER COLUMN ... SET DEFAULT (expression) is INSTANT too and only affects new rows.', 'Fill the existing rows with UPDATE in primary-key ranges.']
           : [`Large table: ${ghOst(table, '<the same actions>')}.`]),
-        `Small table, in a maintenance window: ${lower(withClause(stmt, 'ALGORITHM=COPY, LOCK=SHARED').step)} The explicit clause documents that writes are blocked.`,
+        ...(stmt.ops.some((op) => op.op === 'add_column' && op.type?.generated === 'STORED') ? ['A VIRTUAL generated column can be added without a table copy.'] : []),
+        accept(stmt, 'ALGORITHM=COPY, LOCK=SHARED'),
       ],
-      ...sqlOf(withClause(stmt, 'ALGORITHM=COPY, LOCK=SHARED')),
     };
   }
   if (cls === 'shared') {
-    const { sql, step } = withClause(stmt, 'ALGORITHM=INPLACE, LOCK=SHARED');
     return {
       summary: 'This change blocks writes in every MySQL version. Schedule it and say so explicitly, or use an online schema change tool.',
-      steps: [`In a maintenance window: ${lower(step)}`, 'On a large table use gh-ost or pt-online-schema-change instead.'],
-      ...(sql ? { sql } : {}),
+      steps: ['On a large table use gh-ost or pt-online-schema-change.', accept(stmt, 'ALGORITHM=INPLACE, LOCK=SHARED')],
     };
   }
   const instant = (cls === 'instant' || cls === 'metadata') && bestAddColumnClause(ctx) !== INPLACE;
@@ -638,8 +678,8 @@ function clauseFix(stmt: Statement, ctx: RuleContext, cls: MysqlDdlClass): SafeR
   };
 }
 
-function sqlOf({ sql }: { sql?: string }): { sql?: string } {
-  return sql ? { sql } : {};
+/** Not offered as sql, because it is the same change with the same lock. */
+function accept(stmt: Statement, clause: string): string {
+  const written = stmt.mysqlAlter!.style === 'index' ? clause.replace(', ', ' ') : clause;
+  return `Small table, or a maintenance window that a person agreed to: keep the statement and give it the clause ${written}. It blocks writes just the same, and the verdict becomes "acknowledged".`;
 }
-
-const lower = (text: string): string => text.charAt(0).toLowerCase() + text.slice(1);

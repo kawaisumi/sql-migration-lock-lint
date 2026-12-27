@@ -63,7 +63,7 @@ describe('input', () => {
   it('reads stdin', () => {
     const r = run(['lint', '--dialect', 'postgres', '--format', 'json'], 'CREATE INDEX idx_email ON users(email);');
     const out = JSON.parse(r.stdout);
-    expect(out.summary).toEqual({ files: 1, error: 1, warning: 0, info: 0 });
+    expect(out.summary).toEqual({ verdict: 'unsafe', files: 1, error: 1, warning: 0, info: 0 });
     expect(out.results[0].diagnostics[0].safeRewriteGuide.sql).toBe('CREATE INDEX CONCURRENTLY idx_email ON users(email);');
   });
   it('reads a Prisma-style tree in order and shares what earlier files establish', () => {
@@ -129,7 +129,7 @@ describe('hostile files', () => {
 
 describe('.locklintrc.json', () => {
   it('applies from a parent directory and switches off one rule', () => {
-    file('.locklintrc.json', JSON.stringify({ dialect: 'postgres', version: '15', rules: { 'pg/require-concurrent-index': 'off' } }));
+    file('.locklintrc.json', JSON.stringify({ dialect: 'postgres', version: '15', singleTransaction: false, rules: { 'pg/require-concurrent-index': 'off' } }));
     file('db/1.sql', `${ERROR}DELETE FROM t;\n`);
     const r = run(['lint', 'db', '--format', 'json']);
     expect(JSON.parse(r.stdout).results[0].diagnostics.map((d: { ruleId: string }) => d.ruleId)).toEqual(['sql/dml-without-where']);
@@ -147,6 +147,9 @@ describe('.locklintrc.json', () => {
     '{"rules":{"PARSE_ERROR":"off"}}',
     '{"rules":{"sql/dml-without-where":"info"}}',
     '{"version":8}',
+    '{"singleTransaction":"yes"}',
+    '{"placeholders":{"a b":"hunter2"}}',
+    '{"placeholders":["hunter2"]}',
   ])('rejects %s', (content) => {
     file('.locklintrc.json', content);
     const r = run(['lint', '-d', 'postgres'], 'SELECT 1;');
@@ -168,7 +171,8 @@ describe('output', () => {
     const validate = ajv.compile(schema);
     expect(validate(report), JSON.stringify(validate.errors)).toBe(true);
     const { results, tool } = report.runs[0];
-    expect(results).toHaveLength(4);
+    // The hint about one transaction is the fifth.
+    expect(results).toHaveLength(5);
     for (const x of results) expect(tool.driver.rules[x.ruleIndex].id).toBe(x.ruleId);
     expect(results[0].locations[0].physicalLocation.artifactLocation.uri).toBe('db/mig%20ration%231.sql');
   });
@@ -190,6 +194,32 @@ describe('output', () => {
     const r = run(['lint', '-d', 'mysql', '--version', '8.0.36'], Array(20).fill('ALTER TABLE t ADD INDEX i (a);').join('\n'));
     expect(r.stdout.match(/ why {2}/g)).toHaveLength(1);
     expect(r.stdout.split('\n').length).toBeLessThan(90);
+  });
+  it('prints the required steps next to the SQL, and the verdict', () => {
+    const out = run(['lint', '-d', 'mysql', '--version', '8.0.36'], 'ALTER TABLE o ADD FOREIGN KEY (a) REFERENCES u (id);').stdout;
+    expect(out).toContain('SET SESSION foreign_key_checks = OFF;');
+    expect(out).toMatch(/- .*SELECT COUNT\(\*\) FROM o/);
+    expect(out).toContain('Verdict: unsafe');
+    expect(out).not.toContain('statement in sql.');
+  });
+  it('names every line of a merged hint, in SARIF as results of their own', () => {
+    const sql = Array.from({ length: 3 }, (_, i) => `ALTER TABLE t${i} ADD INDEX i (a);`).join('\n');
+    expect(run(['lint', '-d', 'mysql', '--version', '8.0.36'], sql).stdout).toContain('also on lines 2, 3');
+    const report = JSON.parse(run(['lint', '-d', 'mysql', '--version', '8.0.36', '-f', 'sarif'], sql).stdout);
+    expect(report.runs[0].results.map((r: any) => r.locations[0].physicalLocation.region.startLine)).toEqual([1, 2, 3]);
+  });
+  it('lists what comments hide', () => {
+    const out = run(['lint', '-d', 'mysql'], '-- lock-lint-ignore sql/data-loss: agreed\nDROP TABLE t;').stdout;
+    expect(out).toContain('1 finding hidden by comments: stdin.sql:2 sql/data-loss');
+    expect(out).toContain('Verdict: acknowledged');
+  });
+  it('takes placeholders and the transaction setting from flags', () => {
+    const fk = "SET lock_timeout = '5s'; ALTER TABLE ${s}.o ADD CONSTRAINT c CHECK (a > 0) NOT VALID; ALTER TABLE ${s}.o VALIDATE CONSTRAINT c;";
+    const lint = (...flags: string[]) => run(['lint', '-d', 'postgres', ...flags], fk);
+    expect(lint().stdout).toContain('The value of ${s} is not known');
+    expect(lint('--placeholder', 's=app').status).toBe(0);
+    expect(lint('--placeholder', 's=app', '--single-transaction').stdout).toContain('pg/long-lock-in-transaction');
+    expect(lint('--placeholder', 'hunter2')).toMatchObject({ status: 2, stderr: expect.not.stringContaining('hunter2') });
   });
   it('explains a rule', () => {
     expect(run(['explain', 'mysql/add-column-position-lock']).stdout).toContain('8.0.29+');

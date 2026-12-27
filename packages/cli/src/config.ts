@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { validateRuleSettings, type Dialect, type RuleSetting, type Severity } from 'sql-migration-lock-lint-core';
+import { validatePlaceholders, validateRuleSettings, type Dialect, type RuleSetting, type Severity } from 'sql-migration-lock-lint-core';
 import { displayPath, readSqlFile, UsageError } from './files.js';
 
 export const CONFIG_NAME = '.locklintrc.json';
@@ -10,9 +10,11 @@ export interface Config {
   version?: string;
   failOn?: Severity | 'never';
   rules?: Record<string, RuleSetting>;
+  singleTransaction?: boolean;
+  placeholders?: Record<string, string>;
 }
 
-const KEYS = new Set(['$schema', 'dialect', 'version', 'failOn', 'rules']);
+const KEYS = new Set(['$schema', 'dialect', 'version', 'failOn', 'rules', 'singleTransaction', 'placeholders']);
 
 export function parseDialect(value: unknown): Dialect {
   if (value === 'mysql') return 'mysql';
@@ -41,7 +43,7 @@ export function loadConfig(explicit?: string, cwd = process.cwd()): Config {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new UsageError(`${name} must be an object.`);
   const input = raw as Record<string, unknown>;
   for (const key of Object.keys(input)) {
-    if (!KEYS.has(key)) throw new UsageError(`Unknown key in ${name}. Allowed: dialect, version, failOn, rules.`);
+    if (!KEYS.has(key)) throw new UsageError(`Unknown key in ${name}. Allowed: dialect, version, failOn, rules, singleTransaction, placeholders.`);
   }
   const config: Config = {};
   if (input.dialect !== undefined) config.dialect = parseDialect(input.dialect);
@@ -50,6 +52,17 @@ export function loadConfig(explicit?: string, cwd = process.cwd()): Config {
     config.version = input.version;
   }
   if (input.failOn !== undefined) config.failOn = parseFailOn(input.failOn);
+  if (input.singleTransaction !== undefined) {
+    if (typeof input.singleTransaction !== 'boolean') throw new UsageError(`"singleTransaction" in ${name} must be true or false.`);
+    config.singleTransaction = input.singleTransaction;
+  }
+  if (input.placeholders !== undefined) {
+    try {
+      config.placeholders = Object.fromEntries(validatePlaceholders(input.placeholders));
+    } catch (e) {
+      throw new UsageError(`${name}: ${(e as Error).message}`);
+    }
+  }
   if (input.rules !== undefined) {
     if (typeof input.rules !== 'object' || input.rules === null || Array.isArray(input.rules)) {
       throw new UsageError(`"rules" in ${name} must be an object.`);

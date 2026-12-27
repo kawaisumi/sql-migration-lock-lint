@@ -1,7 +1,8 @@
 import { loadModule, parsePlPgSQLSync, parseSync } from 'libpg-query';
-import { namePart } from '../sql-text.js';
+import { displayName, namePart } from '../sql-text.js';
 import type { ColumnType, IndexDef, PgLock, SourceRange, Statement } from '../types.js';
 import { SqlParseError } from './error.js';
+import { POSTGRES_FUNCTIONS } from './builtin-functions.js';
 import { splitTopLevel } from './cursor.js';
 import { blankNonTokens, lex, type RawStatement, type Token } from './lexer.js';
 import { FIXED_FUNCTIONS, VOLATILE_FUNCTIONS } from './postgres-functions.js';
@@ -35,6 +36,7 @@ function adapt(text: string, base: number, depth: number): Statement {
     unanalyzed: [],
     unchecked: [],
     noTransaction: [],
+    long: [],
   };
   const { ast, toIndex } = parseText(text, base);
   const ctx: Ctx = { stmt, text, base, toIndex, insideBlock: depth > 0 };
@@ -42,6 +44,8 @@ function adapt(text: string, base: number, depth: number): Statement {
   const root = isNode(ast) ? ast : {};
   collectDdl(root, ctx);
   collectFacts(root, ctx);
+  collectCalls(root, ctx);
+  for (const l of stmt.locks) l.offset = base;
   if (isNode(root.DoStmt)) analyzeDoBlock(text, root.DoStmt, ctx, depth);
   return stmt;
 }
@@ -173,7 +177,7 @@ const HARMLESS = new Set(
     'AlterUserMappingStmt DropUserMappingStmt CreateForeignTableStmt ImportForeignSchemaStmt DefineStmt CreateCastStmt ' +
     'CreateConversionStmt CreateOpClassStmt CreateOpFamilyStmt AlterOpFamilyStmt AlterTSDictionaryStmt AlterTSConfigurationStmt ' +
     'CreateTransformStmt CreateLanguageStmt CreateEventTrigStmt AlterEventTrigStmt CreatedbStmt AlterDatabaseStmt AlterDatabaseSetStmt ' +
-    'AlterSystemStmt CheckPointStmt LoadStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt ' +
+    'CheckPointStmt LoadStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt ' +
     'CreateTableSpaceStmt AlterTableSpaceOptionsStmt DropTableSpaceStmt AlterTypeStmt AlterCollationStmt DoStmt'
   ).split(' '),
 );
@@ -183,10 +187,10 @@ const NODE_NAMES: Record<string, string> = {
   AlterTableMoveAllStmt: 'ALTER ... ALL IN TABLESPACE',
   CallStmt: 'CALL',
   DropOwnedStmt: 'DROP OWNED',
-  DropdbStmt: 'DROP DATABASE',
   ExecuteStmt: 'EXECUTE',
   MergeStmt: 'MERGE',
   ReassignOwnedStmt: 'REASSIGN OWNED',
+  AlterSystemStmt: 'ALTER SYSTEM',
 };
 
 function collectDdl(root: AstNode, ctx: Ctx): void {
@@ -257,6 +261,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       indexes,
       offset,
       ...(isNode(create.relation) && create.relation.relpersistence === 't' ? { temporary: true } : {}),
+      ...(create.oncommit === 'ONCOMMIT_DROP' ? { untilCommit: true } : {}),
     });
     for (const target of referenced) {
       if (target !== table) locks.push({ table: target, lock: 'SHARE ROW EXCLUSIVE', what: 'CREATE TABLE ... REFERENCES' });
@@ -278,6 +283,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       ifNotExists: Boolean(createAs.if_not_exists) || ctx.insideBlock,
       offset,
       ...(isNode(rel) && rel.relpersistence === 't' ? { temporary: true } : {}),
+      ...(createAs.into.onCommit === 'ONCOMMIT_DROP' ? { untilCommit: true } : {}),
     });
     return;
   }
@@ -310,6 +316,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       ...(name !== undefined ? { name } : {}),
     });
     if (index.concurrent) needsNoTransaction('CREATE INDEX CONCURRENTLY');
+    else locks.push({ table: relName(index.relation), lock: 'SHARE', what: 'CREATE INDEX' });
     return;
   }
 
@@ -327,15 +334,24 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     } else if (type === 'OBJECT_TRIGGER' || type === 'OBJECT_POLICY' || type === 'OBJECT_RULE') {
       const what = `DROP ${type.slice(7)}`;
       for (const l of lists) locks.push({ table: qualified((l as unknown[]).slice(0, -1)), lock: 'ACCESS EXCLUSIVE', what });
+    } else if (type === 'OBJECT_SCHEMA' && drop.behavior === 'DROP_CASCADE') {
+      for (const name of names) ops.push({ op: 'drop_data', what: 'DROP SCHEMA ... CASCADE', name, offset });
     } else if (drop.behavior === 'DROP_CASCADE') {
       // CASCADE can remove columns, triggers and whole tables.
       uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')} ... CASCADE`);
+    } else if (type === 'OBJECT_FOREIGN_TABLE' || type === 'OBJECT_MATVIEW') {
+      uncheckedAs(`DROP ${type === 'OBJECT_MATVIEW' ? 'MATERIALIZED VIEW' : 'FOREIGN TABLE'}`);
     }
     return;
   }
 
   const rename = root.RenameStmt;
   if (isNode(rename)) {
+    const kind = String(rename.renameType).slice(7);
+    // Names that no query uses.
+    const internal = /^(INDEX|TABCONSTRAINT|DOMCONSTRAINT|TRIGGER|POLICY|RULE|EVENT_TRIGGER|PUBLICATION|SUBSCRIPTION|STATISTIC_EXT)$/.test(kind);
+    if (!internal && !/^(TABLE|COLUMN)$/.test(kind)) uncheckedAs(`Renaming this ${kind.toLowerCase().replaceAll('_', ' ')}`);
+    else if (kind === 'COLUMN' && rename.relationType !== 'OBJECT_TABLE') uncheckedAs('Renaming this column');
     if (!isNode(rename.relation)) return;
     const table = relName(rename.relation);
     const to = namePart(String(rename.newname ?? ''));
@@ -352,20 +368,24 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     return;
   }
 
+  const alterEnum = root.AlterEnumStmt;
+  if (isNode(alterEnum) && alterEnum.oldVal !== undefined) return uncheckedAs('Renaming this enum value');
+
   const move = root.AlterObjectSchemaStmt;
   if (isNode(move)) {
     if (move.objectType === 'OBJECT_TABLE' && isNode(move.relation)) {
       const from = relName(move.relation);
       ops.push({ op: 'rename_table', from, to: `${namePart(String(move.newschema ?? ''))}.${from.split('.').at(-1)}`, offset });
       locks.push({ table: from, lock: 'ACCESS EXCLUSIVE', what: 'SET SCHEMA' });
-    }
+    } else uncheckedAs('SET SCHEMA');
     return;
   }
 
   const truncate = root.TruncateStmt;
   if (isNode(truncate) && Array.isArray(truncate.relations)) {
-    for (const r of truncate.relations) {
-      const table = isNode(r) ? relName(r.RangeVar) : '';
+    const tables = truncate.relations.map((r) => (isNode(r) ? relName(r.RangeVar) : ''));
+    ops.push({ op: 'truncate', tables, offset });
+    for (const table of tables) {
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'TRUNCATE' });
     }
     return;
@@ -426,12 +446,35 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     return;
   }
 
+  const dropDatabase = root.DropdbStmt;
+  if (isNode(dropDatabase)) {
+    ops.push({ op: 'drop_data', what: 'DROP DATABASE', name: namePart(String(dropDatabase.dbname ?? '')), offset });
+    return;
+  }
+
+  const insert = root.InsertStmt;
+  if (isNode(insert)) {
+    const query = isNode(insert.selectStmt) && isNode(insert.selectStmt.SelectStmt) ? insert.selectStmt.SelectStmt : undefined;
+    if (query && (query.fromClause || query.op !== 'SETOP_NONE')) ctx.stmt.long.push({ offset, what: 'INSERT ... SELECT' });
+    return;
+  }
+  const copy = root.CopyStmt;
+  if (isNode(copy)) {
+    ctx.stmt.long.push({ offset, what: 'COPY' });
+    if (copy.is_program) uncheckedAs('The program that COPY starts');
+    return;
+  }
+
   const tx = root.TransactionStmt;
   if (isNode(tx)) {
     if (tx.kind === 'TRANS_STMT_BEGIN' || tx.kind === 'TRANS_STMT_START') session.push({ effect: 'begin' });
-    else if (tx.kind === 'TRANS_STMT_COMMIT' || tx.kind === 'TRANS_STMT_PREPARE') session.push({ effect: 'end' });
-    else if (tx.kind === 'TRANS_STMT_ROLLBACK') session.push({ effect: 'end', rollback: true });
-    else if (tx.kind === 'TRANS_STMT_ROLLBACK_TO') session.push({ effect: 'rollback_to' });
+    else if (tx.kind === 'TRANS_STMT_COMMIT' || tx.kind === 'TRANS_STMT_PREPARE') {
+      session.push({ effect: 'end' });
+      if (tx.chain) session.push({ effect: 'begin' });
+    } else if (tx.kind === 'TRANS_STMT_ROLLBACK') {
+      session.push({ effect: 'end', rollback: true });
+      if (tx.chain) session.push({ effect: 'begin' });
+    } else if (tx.kind === 'TRANS_STMT_ROLLBACK_TO') session.push({ effect: 'rollback_to' });
     return;
   }
 
@@ -441,19 +484,14 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const args = Array.isArray(set.args) ? set.args : [];
     if (set.kind === 'VAR_RESET_ALL') {
       session.push({ effect: 'lock_timeout', enabled: false, local: false }, { effect: 'schema', name: undefined, local: false });
-    } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? constant(args[0]) : undefined, local, ctx);
+    } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? (constant(args[0]) ?? null) : undefined, local, ctx);
     return;
   }
 
-  // SELECT set_config('lock_timeout', '5s', false)
-  const select = root.SelectStmt;
-  if (isNode(select) && Array.isArray(select.targetList)) {
-    for (const t of select.targetList) {
-      const call = isNode(t) && isNode(t.ResTarget) && isNode(t.ResTarget.val) ? t.ResTarget.val.FuncCall : undefined;
-      if (!isNode(call) || strings(call.funcname).at(-1) !== 'set_config' || !Array.isArray(call.args)) continue;
-      const isLocal = isNode(call.args[2]) && isNode(call.args[2].A_Const) ? call.args[2].A_Const.boolval : undefined;
-      collectSetting(constant(call.args[0]) ?? '', constant(call.args[1]), isNode(isLocal) && isLocal.boolval === true, ctx);
-    }
+  const discard = root.DiscardStmt;
+  if (isNode(discard)) {
+    const all = discard.target === 'DISCARD_ALL';
+    if (all || discard.target === 'DISCARD_TEMP') session.push({ effect: 'discard', all });
     return;
   }
 
@@ -473,16 +511,59 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   if (!HARMLESS.has(node)) uncheckedAs(Object.hasOwn(NODE_NAMES, node) ? NODE_NAMES[node]! : 'This statement');
 }
 
-/** value: undefined for RESET, DEFAULT and anything that is not a constant. */
-function collectSetting(name: string, value: string | undefined, local: boolean, ctx: Ctx): void {
+const RUNS_FUNCTIONS = new Set('SelectStmt InsertStmt UpdateStmt DeleteStmt MergeStmt CreateTableAsStmt ExplainStmt DeclareCursorStmt CopyStmt'.split(' '));
+
+/** Function calls that change the session, or that can do anything. */
+function collectCalls(root: AstNode, ctx: Ctx): void {
+  if (!RUNS_FUNCTIONS.has(Object.keys(root)[0] ?? '')) return;
+  const { stmt } = ctx;
+  const seen = new Set<string>();
+  walk(root, (n) => {
+    const target = isNode(n.UpdateStmt) ? relName(n.UpdateStmt.relation) : '';
+    if (/^(?:pg_catalog\.)?pg_settings$/.test(target)) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
+    const call = n.FuncCall;
+    if (!isNode(call)) return;
+    const names = strings(call.funcname);
+    const name = names.at(-1) ?? '';
+    const builtin = names.length === 1 || names[0] === 'pg_catalog';
+    if (builtin && name === 'set_config') {
+      const args = Array.isArray(call.args) ? call.args : [];
+      const setting = constant(args[0]);
+      const isLocal = isNode(args[2]) && isNode(args[2].A_Const) ? args[2].A_Const.boolval : undefined;
+      if (setting === undefined) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
+      else collectSetting(setting, constant(args[1]) ?? null, isNode(isLocal) && isLocal.boolval === true, ctx);
+      return;
+    }
+    const full = names.map(namePart).join('.');
+    if ((builtin && POSTGRES_FUNCTIONS.has(name)) || seen.has(full)) return;
+    seen.add(full);
+    stmt.unchecked.push({ offset: ctx.base, what: `The function ${displayName(full)}` });
+  });
+}
+
+const UNKNOWN_SETTING =
+  'This statement changes a setting whose name cannot be seen. It can change how quotes are read, the schema or the timeouts, so check the rest of the file by hand.';
+
+/** Settings that decide where a string ends, with the values that leave it alone. */
+const QUOTING_SETTINGS: Record<string, RegExp> = {
+  standard_conforming_strings: /^(on|true|yes|1)$/i,
+  // Left out are those in which the second byte of a character can be a backslash.
+  client_encoding: /^(utf-?8|unicode|sql_ascii|latin-?\d+|iso[-_]?8859[-_]\d+|win(dows-?)?125\d|win866|win874|koi8-?[ru]?|euc[-_](cn|jp|jis_2004|kr|tw))$/i,
+};
+
+/** value: undefined for RESET, DEFAULT, null for anything that is not a constant. */
+function collectSetting(name: string, value: string | null | undefined, local: boolean, ctx: Ctx): void {
   const { session, unanalyzed } = ctx.stmt;
   const setting = name.toLowerCase();
-  if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', enabled: isPositiveTimeout(value), local });
+  if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', enabled: isUsefulTimeout(value), local });
   else if (setting === 'search_path') {
     // New tables go to the first schema of the list.
+    if (value === null) return void session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local });
     const first = (value ?? 'public').split(',')[0]!.trim().replace(/^"(.*)"$/, '$1');
     session.push({ effect: 'schema', name: first === 'public' || first === '$user' ? undefined : namePart(first), local });
-  } else if (setting === 'standard_conforming_strings' && !/^(on|true|yes|1)$/i.test(value ?? 'on')) {
+  } else if (setting === 'session_replication_role') {
+    if (value !== undefined && value !== 'origin') ctx.stmt.unchecked.push({ offset: ctx.base, what: 'Skipping triggers and foreign keys with session_replication_role' });
+  } else if (Object.hasOwn(QUOTING_SETTINGS, setting) && value !== undefined && !QUOTING_SETTINGS[setting]!.test(value ?? '')) {
     unanalyzed.push({
       offset: ctx.base,
       reason: 'This setting changes how backslashes in string literals are read, so the statements after it may be split in the wrong place. Check the rest of the file by hand.',
@@ -540,6 +621,7 @@ function rangeAfter(ctx: Ctx, clause: Token[], keyword: string, skipKeyword: boo
 }
 
 function constant(node: unknown): string | undefined {
+  if (isNode(node) && isNode(node.TypeCast)) return constant(node.TypeCast.arg);
   const c = isNode(node) && isNode(node.A_Const) ? node.A_Const : undefined;
   if (!c) return undefined;
   if (isNode(c.sval)) return String(c.sval.sval ?? '');
@@ -550,10 +632,18 @@ function constant(node: unknown): string | undefined {
 
 const TIMEOUT_UNITS: Record<string, number> = { us: 0.001, ms: 1, s: 1000, min: 60_000, h: 3_600_000, d: 86_400_000 };
 
+/** A queue that is this long already is an outage. */
+const MAX_TIMEOUT = 600_000;
+
+/** Matches no name that a file can contain. */
+const UNKNOWN_SCHEMA = '\0unknown';
+
 /** The server rounds to whole milliseconds, and 0 means no timeout. */
-function isPositiveTimeout(value: string | undefined): boolean {
+function isUsefulTimeout(value: string | null | undefined): boolean {
   const m = /^\s*(\d+(?:\.\d*)?|\.\d+)\s*(us|ms|s|min|h|d)?\s*$/.exec(value ?? '');
-  return m !== null && Math.round(Number(m[1]) * TIMEOUT_UNITS[m[2] ?? 'ms']!) >= 1;
+  if (!m) return false;
+  const ms = Math.round(Number(m[1]) * TIMEOUT_UNITS[m[2] ?? 'ms']!);
+  return ms >= 1 && ms <= MAX_TIMEOUT;
 }
 
 const SUPPORTED_ALTER = new Set(
@@ -628,6 +718,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
     }
   } else if (subtype === 'AT_ValidateConstraint') {
     ops.push({ op: 'validate_constraint', table, name, offset });
+    ctx.stmt.long.push({ offset, what: 'VALIDATE CONSTRAINT' });
   } else if (subtype === 'AT_DropConstraint') {
     ops.push({ op: 'drop_constraint', table, name, offset });
   } else if (subtype === 'AT_DetachPartition' && isNode(def.PartitionCmd) && def.PartitionCmd.concurrent) {
@@ -742,6 +833,7 @@ function collectFacts(root: AstNode, ctx: Ctx): void {
         verb,
         table: relName(dml.relation),
         where: whereState(dml.whereClause),
+        bounded: boundedColumns(dml.whereClause),
         offset: ctx.base + Math.max(keyword, 0),
       });
       collectPredicates(dml.whereClause, ctx);
@@ -804,6 +896,23 @@ function hasEquality(where: unknown): boolean {
       if (isNode(e.lexpr) && e.lexpr.ColumnRef) found = true;
     }
     return !isNode(e) && !isNode(n.SubLink);
+  });
+  return found;
+}
+
+/** Columns that the whole condition limits to constants: id = 5, id IN (1, 2), id BETWEEN 1 AND 1000. */
+function boundedColumns(where: unknown): string[] {
+  const found: string[] = [];
+  const isConstant = (n: unknown): boolean => isNode(n) && Boolean(n.A_Const ?? n.ParamRef);
+  walk(where, (n) => {
+    if (isNode(n.BoolExpr)) return n.BoolExpr.boolop === 'AND_EXPR';
+    const e = n.A_Expr;
+    if (!isNode(e)) return !isNode(n.SubLink);
+    const column = isNode(e.lexpr) && isNode(e.lexpr.ColumnRef) ? strings(e.lexpr.ColumnRef.fields).at(-1) : undefined;
+    const right = isNode(e.rexpr) && isNode(e.rexpr.List) && Array.isArray(e.rexpr.List.items) ? e.rexpr.List.items : [e.rexpr];
+    const limits = e.kind === 'AEXPR_BETWEEN' || ((e.kind === 'AEXPR_OP' || e.kind === 'AEXPR_IN') && strings(e.name)[0] === '=');
+    if (column !== undefined && limits && right.every(isConstant)) found.push(column);
+    return false;
   });
   return found;
 }
@@ -964,9 +1073,9 @@ function analyzeDoBlock(text: string, node: AstNode, ctx: Ctx, depth: number): v
       return false;
     }
     // FOR loops can also run DML with RETURNING.
-    const exec = n.PLpgSQL_stmt_execsql ?? n.PLpgSQL_stmt_fors;
+    const exec = n.PLpgSQL_stmt_execsql ?? n.PLpgSQL_stmt_fors ?? n.PLpgSQL_stmt_perform;
     if (!isNode(exec)) return;
-    const holder = exec.sqlstmt ?? exec.query;
+    const holder = exec.sqlstmt ?? exec.query ?? exec.expr;
     const expr = isNode(holder) && isNode(holder.PLpgSQL_expr) ? holder.PLpgSQL_expr : undefined;
     const query = typeof expr?.query === 'string' ? expr.query : undefined;
     if (query === undefined) return;
@@ -982,6 +1091,7 @@ function analyzeDoBlock(text: string, node: AstNode, ctx: Ctx, depth: number): v
       ctx.stmt.unanalyzed.push(...sub.unanalyzed);
       ctx.stmt.unchecked.push(...sub.unchecked);
       ctx.stmt.noTransaction.push(...sub.noTransaction);
+      ctx.stmt.long.push(...sub.long);
     } catch (e) {
       unsupported(e instanceof SqlParseError ? e.reason : 'This statement could not be parsed.', inner);
     }

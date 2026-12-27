@@ -1,4 +1,4 @@
-import { ruleCatalog, type Diagnostic, type Dialect, type LintResult } from 'sql-migration-lock-lint-core';
+import { RUN_SQL, ruleCatalog, worstVerdict, type Diagnostic, type Dialect, type LintResult } from 'sql-migration-lock-lint-core';
 import pkg from '../package.json' with { type: 'json' };
 
 export interface FileResult extends LintResult {
@@ -21,7 +21,7 @@ function toJson(results: FileResult[]): object {
   return {
     tool: 'sql-migration-lock-lint',
     toolVersion: pkg.version,
-    summary: { files: results.length, error: count(results, 'error'), warning: count(results, 'warning'), info: count(results, 'info') },
+    summary: { verdict: worstVerdict(results.map((r) => r.verdict)), files: results.length, error: count(results, 'error'), warning: count(results, 'warning'), info: count(results, 'info') },
     results,
   };
 }
@@ -43,10 +43,10 @@ function toText(results: FileResult[], color: boolean): string {
         `${paint(1, `${r.file}:${d.line}:${d.column}`)}  ${paint(severityColor[d.severity], d.severity)}  ${paint(2, d.ruleId)}`,
         `  ${d.message}`,
         ...once('why ', d.reason),
+        ...(d.alsoLines ? [`  ${paint(2, 'also')} on line${d.alsoLines.length === 1 ? '' : 's'} ${d.alsoLines.join(', ')}`] : []),
         ...once('lock', d.lockImpact.summary),
         ...once('fix ', d.safeRewriteGuide.summary),
-        // Without SQL to run, the steps are the answer.
-        ...(d.safeRewriteGuide.sql ? [] : d.safeRewriteGuide.steps.flatMap((s) => once('   -', s))),
+        ...d.safeRewriteGuide.steps.filter((s) => s !== RUN_SQL).flatMap((s) => once('   -', s)),
         ...(d.safeRewriteGuide.sql?.split('\n').map((l) => `       ${paint(32, l)}`) ?? []),
         ...(d.safeRewriteGuide.template ? [`  ${paint(2, 'template, fill in every <...> first:')}`].concat(d.safeRewriteGuide.template.split('\n').map((l) => `       ${paint(33, l)}`)) : []),
         '',
@@ -57,16 +57,28 @@ function toText(results: FileResult[], color: boolean): string {
   const statements = results.reduce((n, r) => n + r.statements, 0);
   const [errors, warnings, infos] = [count(results, 'error'), count(results, 'warning'), count(results, 'info')];
   const checked = `${files} file${files === 1 ? '' : 's'}, ${statements} statement${statements === 1 ? '' : 's'} checked`;
+  const ignored = results.flatMap((r) => r.ignored.map((i) => `${r.file}:${i.line} ${i.ruleId}`));
+  if (ignored.length > 0) {
+    const shown = ignored.slice(0, 20).join(', ');
+    out.push(`${ignored.length} finding${ignored.length === 1 ? '' : 's'} hidden by comments: ${shown}${ignored.length > 20 ? ', ...' : ''}`);
+  }
   out.push(
     errors + warnings + infos === 0
       ? `${paint(32, 'No problems found')} (${checked})`
       : `${errors} error${errors === 1 ? '' : 's'}, ${warnings} warning${warnings === 1 ? '' : 's'}${infos ? `, ${infos} info` : ''} (${checked})`,
+    `Verdict: ${worstVerdict(results.map((r) => r.verdict))}`,
   );
   return `${out.join('\n')}\n`;
 }
 
 /** SARIF viewers turn [text](url) in a message into a link, and names come from the SQL. */
 const escapeLinks = (text: string): string => text.replace(/[\\[\]]/g, '\\$&');
+
+/** Viewers mark lines, so a finding that stands for several lines is written out again. */
+function onEveryLine(d: Diagnostic): Diagnostic[] {
+  const others = d.alsoLines ?? [];
+  return [d, ...others.map((line) => ({ ...d, line, column: 1, endLine: line, endColumn: 1 }))];
+}
 
 const SARIF_LEVEL = { error: 'error', warning: 'warning', info: 'note' } as const;
 
@@ -102,7 +114,7 @@ function toSarif(results: FileResult[]): object {
         },
         columnKind: 'utf16CodeUnits',
         results: results.flatMap((r) =>
-          r.diagnostics.map((d) => ({
+          r.diagnostics.flatMap(onEveryLine).map((d) => ({
             ruleId: d.ruleId,
             ruleIndex: index.get(d.ruleId),
             level: SARIF_LEVEL[d.severity],

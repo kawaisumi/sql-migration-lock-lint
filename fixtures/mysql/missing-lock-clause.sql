@@ -12,11 +12,11 @@ ALTER TABLE users ENGINE=InnoDB; -- expect: mysql/missing-lock-clause(warning)
 ALTER TABLE users ADD INDEX idx_email (email), ALGORITHM=INPLACE, LOCK=NONE; -- ok: mysql/missing-lock-clause
 ALTER TABLE users ADD INDEX idx_email (email), LOCK=NONE; -- ok: mysql/missing-lock-clause
 ALTER TABLE users ADD COLUMN a INT, ALGORITHM=INSTANT; -- ok: mysql/missing-lock-clause
-ALTER TABLE users ADD FULLTEXT INDEX ft (bio), ALGORITHM=INPLACE, LOCK=SHARED; -- ok: mysql/missing-lock-clause
+ALTER TABLE users ADD FULLTEXT INDEX ft (bio), ALGORITHM=INPLACE, LOCK=SHARED; -- expect: mysql/missing-lock-clause(info)
 ALTER TABLE users RENAME COLUMN a TO b; -- ok: mysql/missing-lock-clause
 ALTER TABLE users COMMENT = 'people'; -- ok: mysql/missing-lock-clause
 SET foreign_key_checks = 0;
-ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE, ALGORITHM=INPLACE, LOCK=NONE; -- ok: mysql/missing-lock-clause
+ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE, ALGORITHM=INPLACE, LOCK=NONE; -- expect: mysql/missing-lock-clause(info)
 SET foreign_key_checks = 1;
 
 CREATE TABLE fresh (id INT PRIMARY KEY, a INT);

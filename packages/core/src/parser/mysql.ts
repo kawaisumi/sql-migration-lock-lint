@@ -1,7 +1,8 @@
 import nodeSqlParser from 'node-sql-parser/build/mysql.js';
-import { namePart } from '../sql-text.js';
+import { displayName, namePart } from '../sql-text.js';
 import type { DdlOp, QueryFact, Statement } from '../types.js';
-import { Cursor } from './cursor.js';
+import { MYSQL_FUNCTIONS } from './builtin-functions.js';
+import { Cursor, splitTopLevel } from './cursor.js';
 import { SqlParseError } from './error.js';
 import { blankNonTokens, type RawStatement, type Token } from './lexer.js';
 import { parseAlterTable, parseCreateTable, parseIndexStatement, parseOptimizeTable } from './mysql-ddl.js';
@@ -36,8 +37,10 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
     unanalyzed: [],
     unchecked: [],
     noTransaction: [],
+    long: [],
   };
   assertSingleStatement(raw);
+  collectQuoting(raw, stmt);
   const words = raw.tokens.slice(0, 4).map((t) => (t.type === 'word' ? t.text : ''));
 
   if (words[0] === 'ALTER' && words[1] === 'TABLE') return Object.assign(stmt, parseAlterTable(raw.tokens, raw.end));
@@ -45,6 +48,30 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
     return Object.assign(stmt, parseIndexStatement(raw.tokens, raw.end));
   }
   if (words[0] === 'DROP' && words[1] === 'INDEX') return Object.assign(stmt, parseIndexStatement(raw.tokens, raw.end));
+  if (words[0] === 'DROP' && words[1] === 'TEMPORARY') {
+    const c = new Cursor(raw.tokens.slice(2), raw.end);
+    if (!c.eat('TABLE')) c.fail('Expected TABLE.');
+    c.eat('IF', 'EXISTS');
+    const tables = [c.name()];
+    while (c.eat(',')) tables.push(c.name());
+    if (!c.eat('RESTRICT')) c.eat('CASCADE');
+    if (!c.done) c.fail('Unexpected text after the name.');
+    stmt.ops.push({ op: 'drop_table', tables, temporary: true, offset: raw.start });
+    return stmt;
+  }
+  if (words[0] === 'TRUNCATE' || (words[0] === 'DROP' && /^(DATABASE|SCHEMA)$/.test(words[1]!))) {
+    const c = new Cursor(raw.tokens, raw.end);
+    const truncate = c.next().text === 'TRUNCATE';
+    if (truncate) c.eat('TABLE');
+    else {
+      c.next();
+      c.eat('IF', 'EXISTS');
+    }
+    const name = truncate ? c.name() : c.ident();
+    if (!c.done) c.fail('Unexpected text after the name.');
+    stmt.ops.push(truncate ? { op: 'truncate', tables: [name], offset: raw.start } : { op: 'drop_data', what: 'DROP DATABASE', name, offset: raw.start });
+    return stmt;
+  }
   if (words[0] === 'OPTIMIZE') {
     const [first, ...others] = parseOptimizeTable(raw.tokens, raw.end);
     if (others.length > 0) stmt.unanalyzed.push({ offset: raw.start, reason: 'Only the first table of OPTIMIZE TABLE is analyzed. Write one statement per table.' });
@@ -63,12 +90,6 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   }
   const fkChecks = foreignKeyChecks(raw);
   if (fkChecks !== undefined) stmt.session.push({ effect: 'foreign_key_checks', enabled: fkChecks });
-  if (changesQuoting(raw)) {
-    stmt.unanalyzed.push({
-      offset: raw.start,
-      reason: 'This sql_mode changes how quotes and backslashes are read, so the statements after it may be split in the wrong place. Check the rest of the file by hand.',
-    });
-  }
   if (isHarmlessStatement(raw)) return stmt;
   // The library reads "foo = 1" as an assignment, so a typo in the verb could pass.
   if (!STATEMENT_VERBS.has(words[0] ?? '') && raw.tokens[0]?.text !== '(') {
@@ -78,8 +99,9 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   const ast = parseWithLibrary(raw, sql);
   if (Array.isArray(ast) && ast.length > 1) throw new SqlParseError(SEVERAL_STATEMENTS, raw.start);
   for (const root of Array.isArray(ast) ? ast : [ast]) collectOps(root as AstNode, raw.start, stmt.ops);
-  if (words.slice(0, 3).includes('TEMPORARY')) for (const op of stmt.ops) if (op.op === 'create_table') op.temporary = true;
+  if (words.slice(0, 3).includes('TEMPORARY')) for (const op of stmt.ops) if (op.op === 'create_table' || op.op === 'drop_table') op.temporary = true;
   collectFacts(ast, raw, stmt.facts);
+  if (words[0] !== 'CALL') collectCalls(ast, stmt);
   const opening = raw.tokens[0]?.text === '(' ? '(' : words.join(' ').trim();
   const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|EVENT|FUNCTION|AGGREGATE|PROCEDURE|TRIGGER)/;
   if (stmt.ops.length === 0 && !HARMLESS.test(`${opening} `) && !created.test(opening)) {
@@ -98,12 +120,84 @@ function assertSingleStatement({ tokens }: RawStatement): void {
   if (at >= 0) throw new SqlParseError(SEVERAL_STATEMENTS, tokens[0]!.start);
 }
 
-/** SET sql_mode with a mode that changes where a string literal ends. */
-function changesQuoting(raw: RawStatement): boolean {
-  if (raw.tokens[0]?.text !== 'SET') return false;
-  const at = raw.tokens.findIndex((t) => t.text === 'SQL_MODE' || /^`sql_mode`$/i.test(t.raw));
-  if (at < 0) return false;
-  return raw.tokens.slice(at).some((t) => (t.type === 'string' ? /NO_BACKSLASH_ESCAPES|ANSI/i.test(t.raw) : t.type === 'number' && Number(t.raw) > 0));
+const QUOTING =
+  'This statement can change how quotes and backslashes are read, so the statements after it may be split in the wrong place. Use a constant sql_mode without NO_BACKSLASH_ESCAPES and ANSI, and utf8mb4, or check the rest of the file by hand.';
+
+/** Every mode that leaves quotes and backslashes alone. */
+const HARMLESS_MODES = new Set(
+  (
+    'ALLOW_INVALID_DATES ERROR_FOR_DIVISION_BY_ZERO HIGH_NOT_PRECEDENCE IGNORE_SPACE NO_AUTO_CREATE_USER NO_AUTO_VALUE_ON_ZERO ' +
+    'NO_DIR_IN_CREATE NO_ENGINE_SUBSTITUTION NO_UNSIGNED_SUBTRACTION NO_ZERO_DATE NO_ZERO_IN_DATE ONLY_FULL_GROUP_BY ' +
+    'PAD_CHAR_TO_FULL_LENGTH PIPES_AS_CONCAT REAL_AS_FLOAT STRICT_ALL_TABLES STRICT_TRANS_TABLES TIME_TRUNCATE_FRACTIONAL TRADITIONAL'
+  ).split(' '),
+);
+/** Left out are those in which the second byte of a character can be a backslash: big5, cp932, gb18030, gbk and sjis. */
+const HARMLESS_CHARSETS = /^(utf8(mb[34])?|latin[1257]|ascii|binary|euckr|eucjpms|ujis|gb2312|greek|hebrew|koi8[ru]|cp125[0167]|cp85[02]|cp866|default)$/i;
+const charsetOf = (t: Token | undefined): string => (t === undefined ? '' : t.type === 'string' ? unquoted(t) : plain(t));
+
+const plain = (t: Token | undefined): string =>
+  t === undefined ? '' : t.type === 'quoted' || t.type === 'string' ? t.raw.slice(1, -1).toUpperCase() : t.text.toUpperCase();
+const unquoted = (t: Token): string => t.raw.slice(1, -1);
+
+/** Reads assignments to sql_mode, character sets and user variables. An unknown value counts as harmful. */
+function collectQuoting(raw: RawStatement, stmt: Statement): void {
+  const { tokens } = raw;
+  const report = (): void => {
+    stmt.unanalyzed.push({ offset: raw.start, reason: QUOTING });
+  };
+  const variables = new Set<string>();
+  tokens.forEach((t, i) => {
+    // @name, but not @@name. "@" stands between user and host in GRANT too, which does no harm here.
+    if (t.text === '@' && tokens[i + 1]?.text !== '@' && tokens[i - 1]?.text !== '@' && tokens[i + 1]) variables.add(plain(tokens[i + 1]));
+  });
+  const saved = new Set<string>();
+  const assigned = new Set<string>();
+  const restored = new Set<string>();
+  if (plain(tokens[0]) === 'SET') {
+    if (plain(tokens[1]) === 'NAMES' || /^(CHARSET|CHARACTER)$/.test(plain(tokens[1]))) {
+      const value = tokens[plain(tokens[1]) === 'CHARACTER' ? 3 : 2];
+      if (!HARMLESS_CHARSETS.test(charsetOf(value))) report();
+    }
+    for (const part of splitTopLevel(tokens.slice(1))) {
+      const at = part.findIndex((t) => t.text === '=');
+      if (at < 0) continue;
+      const target = part.slice(0, at).filter((t) => t.text !== ':');
+      const value = part.slice(at + 1);
+      const name = plain(target.at(-1));
+      if (target.length === 2 && target[0]!.text === '@') {
+        // SET @OLD_SQL_MODE = @@SQL_MODE
+        assigned.add(name);
+        if (isCurrent(value)) saved.add(name);
+      } else if (name === 'SQL_MODE' || name === 'CHARACTER_SET_CLIENT') {
+        // mysqldump restores a value that it saved in a variable.
+        if (value.length === 2 && value[0]!.text === '@') {
+          restored.add(plain(value[1]));
+          stmt.session.push({ effect: 'restore_sql_mode', name: plain(value[1]), offset: raw.start, reason: QUOTING });
+        } else if (name === 'SQL_MODE' ? !isHarmlessMode(value) : value.length !== 1 || !HARMLESS_CHARSETS.test(charsetOf(value[0]))) report();
+      }
+    }
+  }
+  for (const name of variables) if (assigned.has(name) || !restored.has(name)) stmt.session.push({ effect: 'variable', name, saves: saved.has(name) });
+}
+
+/** @@sql_mode, @@session.sql_mode, @@character_set_client */
+function isCurrent(value: Token[]): boolean {
+  const words = value.map(plain);
+  return words[0] === '@' && words[1] === '@' && /^(SQL_MODE|CHARACTER_SET_CLIENT)$/.test(words.at(-1)!) && (words.length === 3 || (words.length === 5 && /^(SESSION|LOCAL|GLOBAL)$/.test(words[2]!)));
+}
+
+/** A constant list of harmless modes, or CONCAT / REPLACE of such lists and the current mode. */
+function isHarmlessMode(value: Token[]): boolean {
+  return value.every((t, i) => {
+    if (t.type === 'string') return unquoted(t).split(',').every((m) => m.trim() === '' || HARMLESS_MODES.has(m.trim().toUpperCase()));
+    if (t.type === 'number') return value.length === 1 && Number(t.raw) === 0;
+    if (/^[(),.]$/.test(t.text)) return true;
+    if (t.text === '@') return value[i + 1]?.text === '@' || value[i - 1]?.text === '@';
+    const word = plain(t);
+    if (word === 'DEFAULT') return value.length === 1;
+    if (/^(CONCAT|REPLACE)$/.test(word)) return value[i + 1]?.text === '(';
+    return /^(SESSION|LOCAL|GLOBAL|SQL_MODE)$/.test(word) || (value.length === 1 && HARMLESS_MODES.has(word));
+  });
 }
 
 /** SET foreign_key_checks = 0, in any of its spellings. */
@@ -149,31 +243,61 @@ function isHarmlessStatement(raw: RawStatement): boolean {
   return false;
 }
 
-/** The library needs exponential time for these when they are nested. */
-const EXPONENTIAL = /^(CAST|TRIM|CONVERT)$/;
-const MAX_EXPONENTIAL_NESTING = 5;
+/**
+ * The library backtracks, and some nestings take it exponential time. It reads
+ * its input only through these methods, so counting the calls gives a limit
+ * that, unlike a timer, always stops at the same point.
+ */
+class MeteredInput {
+  readonly length: number;
+  private left: number;
 
-function assertAffordable(raw: RawStatement): void {
-  const open: boolean[] = [];
-  let depth = 0;
-  raw.tokens.forEach((t, i) => {
-    if (t.type !== 'op') return;
-    if (t.text === '(') {
-      const slow = EXPONENTIAL.test(raw.tokens[i - 1]?.text ?? '');
-      open.push(slow);
-      if (slow && ++depth > MAX_EXPONENTIAL_NESTING) {
-        throw new SqlParseError(`CAST and TRIM are nested deeper than ${MAX_EXPONENTIAL_NESTING} levels.`, t.start);
-      }
-    } else if (t.text === ')' && open.pop()) depth--;
-  });
+  constructor(private readonly text: string) {
+    this.length = text.length;
+    // Ordinary statements need 30 to 150 steps per character.
+    this.left = 3_000_000 + text.length * 400;
+  }
+
+  charCodeAt(i: number): number {
+    this.step();
+    return this.text.charCodeAt(i);
+  }
+
+  charAt(i: number): string {
+    this.step();
+    return this.text.charAt(i);
+  }
+
+  substr(from: number, length?: number): string {
+    this.step();
+    return this.text.substr(from, length);
+  }
+
+  substring(from: number, to?: number): string {
+    this.step();
+    return this.text.substring(from, to);
+  }
+
+  slice(from: number, to?: number): string {
+    this.step();
+    return this.text.slice(from, to);
+  }
+
+  trim(): this {
+    return this;
+  }
+
+  private step(): void {
+    if (--this.left < 0) throw new SqlParseError('This statement is nested in a way that takes too long to analyze.');
+  }
 }
 
 function parseWithLibrary(raw: RawStatement, sql: string): unknown {
-  assertAffordable(raw);
   const text = blankUnsupportedClauses(raw, blankNonTokens(raw, sql));
   try {
-    return parser.astify(text, { database: 'mysql', parseOptions: { includeLocations: true } });
+    return parser.astify(new MeteredInput(text) as unknown as string, { database: 'mysql', parseOptions: { includeLocations: true } });
   } catch (e) {
+    if (e instanceof SqlParseError) throw e;
     const at = (e as { location?: { start?: { offset?: number } } }).location?.start?.offset;
     throw new SqlParseError(
       'The MySQL parser rejected this statement. It is malformed or uses syntax this linter does not support.',
@@ -314,6 +438,18 @@ function collectFacts(ast: unknown, raw: RawStatement, facts: QueryFact[]): void
         });
       }
     }
+  });
+}
+
+/** A stored function can change any table. */
+function collectCalls(ast: unknown, stmt: Statement): void {
+  const seen = new Set<string>();
+  walk(ast, (n) => {
+    if (n.type !== 'function') return;
+    const name = functionName(n);
+    if (name === '' || seen.has(name) || MYSQL_FUNCTIONS.has(name.toLowerCase())) return;
+    seen.add(name);
+    stmt.unchecked.push({ offset: stmt.offset, what: `The function ${displayName(name)}` });
   });
 }
 

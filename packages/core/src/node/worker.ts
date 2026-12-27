@@ -2,6 +2,7 @@ import { parentPort } from 'node:worker_threads';
 import { lint } from '../engine.js';
 import { initialize } from '../parser/index.js';
 import { lintFiles } from '../run.js';
+import { validatePlaceholders } from '../placeholders.js';
 import { resolveVersion } from '../version.js';
 import type { LintRequest, WorkerReply } from './host.js';
 
@@ -23,8 +24,9 @@ for (let i = 0; i < 5; i++) {
 
 port.on('message', ({ id, files, options }: LintRequest & { id: number }) => {
   try {
-    // Validated on its own, because this message never quotes the SQL.
+    // Validated on their own, because these messages never quote the SQL.
     resolveVersion(options.dialect, options.version);
+    validatePlaceholders(options.placeholders);
   } catch (e) {
     return reply({ id, error: (e as Error).message });
   }

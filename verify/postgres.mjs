@@ -86,6 +86,21 @@ const STATEMENTS = [
   'CREATE TABLE t3 (id int REFERENCES t (id))',
   'LOCK TABLE t IN SHARE MODE',
 ];
+/** Run before an UPDATE in the same transaction. */
+const BEFORE_SLOW = [
+  'ALTER TABLE t ADD z int',
+  'ALTER TABLE t ADD CONSTRAINT x CHECK (b > 0) NOT VALID',
+  'ALTER TABLE t ADD CONSTRAINT x FOREIGN KEY (b) REFERENCES u (id) NOT VALID',
+  'ALTER TABLE t ALTER b SET STATISTICS 100',
+  'ALTER TABLE t ALTER b SET DEFAULT 1',
+  'ALTER TABLE t SET (fillfactor = 80)',
+  'ALTER TABLE t RENAME b TO b2',
+  'CREATE INDEX i ON t (b)',
+  'CREATE TRIGGER g BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()',
+  "COMMENT ON TABLE t IS 'x'",
+  'ANALYZE t',
+  'SELECT count(*) FROM t',
+];
 const BLOCKING = ['AccessExclusiveLock', 'ShareRowExclusiveLock'];
 
 const PROBE = `CREATE OR REPLACE FUNCTION probe(q text) RETURNS text LANGUAGE plpgsql AS $$
@@ -144,6 +159,15 @@ function check(version, name) {
       if (run.status !== 0) problems.push(`guide of ${d.ruleId}: ${d.safeRewriteGuide.sql}\n    server: ${run.stderr.trim()}`);
     }
   });
+  for (const sql of BEFORE_SLOW) {
+    checks++;
+    const locks = psql(`${SETUP}\nBEGIN; ${sql}; UPDATE u SET id = id; SELECT 'L|' || string_agg(DISTINCT mode, ',') FROM pg_locks WHERE pid = pg_backend_pid() AND relation = 't'::regclass; ROLLBACK;`, true);
+    const held = /^L\|(.*)$/m.exec(locks.stdout)?.[1]?.split(',') ?? [];
+    if (locks.status !== 0) throw new Error(`${sql}: ${locks.stderr}`);
+    const blocks = held.some((l) => /^(Share|ShareRowExclusive|Exclusive|AccessExclusive)Lock$/.test(l));
+    const reported = lint(`${sql}; UPDATE u SET id = id;`, { ...options(), singleTransaction: true }).diagnostics.some((d) => d.ruleId === 'pg/long-lock-in-transaction');
+    if (blocks !== reported) problems.push(`${sql}; UPDATE ...\n    server holds: ${held.join(', ') || 'nothing'}\n    linter: ${reported ? 'reported' : 'not reported'}`);
+  }
   return { checks, problems };
 }
 

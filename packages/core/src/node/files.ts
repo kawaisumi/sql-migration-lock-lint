@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { LintFailure } from './host.js';
 
@@ -30,18 +30,28 @@ export function walkSqlFiles(root: string, maxFiles = Number.POSITIVE_INFINITY):
   }
   const collator = new Intl.Collator('en', { numeric: true });
   files.sort((a, b) => collator.compare(a, b));
-  return { files, links: links.length === 0 ? [] : links.filter((link) => isMissed(link, root)).sort() };
+  return { files, links: missedLinks(links, root, files) };
+}
+
+function missedLinks(links: string[], root: string, files: string[]): string[] {
+  if (links.length === 0) return [];
+  const seen = new Set(files.map((f) => realpathSync(f)));
+  return links.filter((link) => isMissed(link, root, seen)).sort();
 }
 
 /** A link matters when it hides SQL that the walk did not see. */
-function isMissed(link: string, root: string): boolean {
+function isMissed(link: string, root: string, seen: Set<string>): boolean {
   let target: string;
   try {
     target = realpathSync(link);
   } catch {
     return link.toLowerCase().endsWith('.sql');
   }
-  if (`${target}${sep}`.startsWith(`${realpathSync(root)}${sep}`)) return false;
+  if (seen.has(target)) return false;
+  const base = `${realpathSync(root)}${sep}`;
+  // A directory in the tree was walked on its own path, unless it is one of the skipped ones.
+  const inTree = `${target}${sep}`.startsWith(base) && !target.slice(base.length).split(sep).some((part) => SKIPPED_DIRECTORIES.has(part));
+  if (inTree && statSync(target).isDirectory()) return false;
   if (link.toLowerCase().endsWith('.sql') || target.toLowerCase().endsWith('.sql')) return true;
   try {
     return readdirSync(target).length > 0;

@@ -17,9 +17,12 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 
 - Lock and rewrite behavior comes from a real server or the official manual, never from memory. Add the statement to `verify/`.
 - Anything that cannot be analyzed must produce `PARSE_ERROR`. Valid DDL that no rule looks at must produce `UNCHECKED_STATEMENT`, so that the verdict is not `safe`. An internal failure must never look like a clean file.
+- `safe` is a promise. An agent stops there. Whatever blocks writes, deletes data, was hidden by a comment or was not understood has another verdict: `acknowledged`, `unchecked` or `unsafe`. A new way to accept or hide a finding needs a test under "a blocking statement is never safe" in `regressions.test.ts`.
+- To decide that something is harmless, list what is known to be harmless and report the rest. Never list what is dangerous: every bypass so far was a spelling that such a list missed (sql_mode, search_path, spaces, functions).
 - Nothing from a string literal, comment or parser error message may reach a diagnostic. Identifiers go through `quoteName` or `displayName`.
 - `safeRewriteGuide.sql` is complete and runs as it is. Never put a stand-in for a value or a missing step in it: use `steps`, or `template` with `<placeholders>` that do not parse.
 - Severity: error when writes are blocked, data is at risk or the server rejects the statement; warning for an online rebuild or an unknown outcome; info for hints.
+- A suggestion never replaces a blocking statement with the same one plus a clause that accepts the lock. Say in `steps` what a person has to agree to.
 - One problem gives one finding. A general rule skips what a specific rule reported (`ctx.reported`).
 - No network, child process or environment access in `packages/*/src`.
 - Every rule needs at least 2 unsafe and 2 safe fixture lines, and `safeRewriteGuide.sql` has to pass the linter itself.
@@ -27,7 +30,7 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 
 ## Fixtures
 
-First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` marks the exact line of a finding, `rule(warning)` also its severity, `-- ok: rule` documents a safe case. A finding without `expect` fails the test.
+First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTransaction=` when needed. `-- expect: rule-a, rule-b` marks the exact line of a finding, `rule(warning)` also its severity, `-- ok: rule` documents a safe case. A finding without `expect` fails the test.
 
 ## Known mistakes
 
@@ -49,5 +52,11 @@ First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` 
 - PostgreSQL rounds `lock_timeout = '0.1ms'` to 0, which switches it off (0014). `SET LOCAL` without `BEGIN` does nothing (0015).
 - An index on an expression blocks writes while it is built (0016).
 - MySQL accepts `INSTANT` for some changes where it refuses `INPLACE`: stored columns next to virtual ones, or on a table with a functional index. Classify with the algorithm that the statement asks for.
-- node-sql-parser takes exponential time on nested `CAST` and `TRIM`. Untrusted SQL only runs in the worker, and nesting is limited.
+- node-sql-parser takes exponential time on some nestings, and not only `CAST` and `TRIM`. A list of them is never complete, so its input counts the steps (`MeteredInput`). Untrusted SQL only runs in the worker.
 - A Docker tag such as `mysql:8.4` moves to newer patches, which can behave differently (8.4.8 and 8.4.9 do). Pin the patch in `verify/`.
+- `sql_mode` can be set with an expression or a variable, `standard_conforming_strings` through `set_config()` or `pg_settings`, and gbk, big5 or sjis hide a backslash in a character.
+- A no-break space is a letter for the server, not a space. `--` followed by one starts no comment in MySQL. JavaScript's `\s` and `trim()` are wrong here.
+- `ON COMMIT DROP`, `DISCARD` and a new `search_path` inside `DO` make a table name mean the real table again.
+- An explicit `ALGORITHM=COPY` or `LOCK=SHARED` once turned an error into `safe`.
+- PostgreSQL keeps locks until `COMMIT`: `NOT VALID` plus `VALIDATE` in one transaction gains nothing.
+- A quoted name can hold `$(...)`. A command line in a hint takes plain names only.
