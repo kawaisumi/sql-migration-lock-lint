@@ -60,3 +60,6 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - An explicit `ALGORITHM=COPY` or `LOCK=SHARED` once turned an error into `safe`.
 - PostgreSQL keeps locks until `COMMIT`: `NOT VALID` plus `VALIDATE` in one transaction gains nothing.
 - A quoted name can hold `$(...)`. A command line in a hint takes plain names only.
+- Own code runs from any expression, not only from `SELECT`: defaults, `USING`, `CHECK`, triggers and every plpgsql node. Visit all of them, never a list of node types.
+- What a file adds with `IF NOT EXISTS` or in a `DO` block may be old. `INHERIT`, `ATTACH`, a rename or `CASCADE` can make a new name reach old data.
+- MySQL compares variable names without accents: `@ÖLD` is `@OLD`.

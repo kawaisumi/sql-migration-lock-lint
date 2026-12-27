@@ -174,7 +174,7 @@ const HARMLESS = new Set(
     'DropRoleStmt CreateStatsStmt AlterStatsStmt ViewStmt NotifyStmt ListenStmt UnlistenStmt DiscardStmt DeallocateStmt PrepareStmt ' +
     'AlterDefaultPrivilegesStmt CreatePublicationStmt AlterPublicationStmt CreateSubscriptionStmt AlterSubscriptionStmt ' +
     'DropSubscriptionStmt CreateFdwStmt AlterFdwStmt CreateForeignServerStmt AlterForeignServerStmt CreateUserMappingStmt ' +
-    'AlterUserMappingStmt DropUserMappingStmt CreateForeignTableStmt ImportForeignSchemaStmt DefineStmt CreateCastStmt ' +
+    'AlterUserMappingStmt DropUserMappingStmt CreateForeignTableStmt ImportForeignSchemaStmt DefineStmt ' +
     'CreateConversionStmt CreateOpClassStmt CreateOpFamilyStmt AlterOpFamilyStmt AlterTSDictionaryStmt AlterTSConfigurationStmt ' +
     'CreateTransformStmt CreateLanguageStmt CreateEventTrigStmt AlterEventTrigStmt CreatedbStmt AlterDatabaseStmt AlterDatabaseSetStmt ' +
     'CheckPointStmt LoadStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt ' +
@@ -191,6 +191,7 @@ const NODE_NAMES: Record<string, string> = {
   MergeStmt: 'MERGE',
   ReassignOwnedStmt: 'REASSIGN OWNED',
   AlterSystemStmt: 'ALTER SYSTEM',
+  CreateCastStmt: 'CREATE CAST',
 };
 
 function collectDdl(root: AstNode, ctx: Ctx): void {
@@ -384,7 +385,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   const truncate = root.TruncateStmt;
   if (isNode(truncate) && Array.isArray(truncate.relations)) {
     const tables = truncate.relations.map((r) => (isNode(r) ? relName(r.RangeVar) : ''));
-    ops.push({ op: 'truncate', tables, offset });
+    ops.push({ op: 'truncate', tables, offset, ...(truncate.behavior === 'DROP_CASCADE' ? { cascade: true } : {}) });
     for (const table of tables) {
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'TRUNCATE' });
     }
@@ -484,7 +485,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const args = Array.isArray(set.args) ? set.args : [];
     if (set.kind === 'VAR_RESET_ALL') {
       session.push({ effect: 'lock_timeout', enabled: false, local: false }, { effect: 'schema', name: undefined, local: false });
-    } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? (constant(args[0]) ?? null) : undefined, local, ctx);
+    } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? (args.length > 1 ? args.map((a) => constant(a) ?? '').join(',') : (constant(args[0]) ?? null)) : undefined, local, ctx);
     return;
   }
 
@@ -495,7 +496,20 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     return;
   }
 
+  const later = root.AlterRoleSetStmt ?? root.AlterDatabaseSetStmt;
+  if (isNode(later)) {
+    const setting = isNode(later.setstmt) ? later.setstmt : {};
+    const name = String(setting.name ?? '').toLowerCase();
+    if (Object.hasOwn(QUOTING_SETTINGS, name)) collectSetting(name, setting.kind === 'VAR_SET_VALUE' ? (constant((setting.args as unknown[])?.[0]) ?? null) : undefined, false, ctx);
+    else if (!HARMLESS_SETTINGS.test(name)) uncheckedAs('A setting for later connections');
+    return;
+  }
+
   const newSchema = root.CreateSchemaStmt;
+  // "$user" comes first in the default search_path, so new tables may land in this schema.
+  if (isNode(newSchema) && isNode(newSchema.authrole) && (newSchema.schemaname === undefined || newSchema.schemaname === newSchema.authrole.rolename)) {
+    session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local: false });
+  }
   if (isNode(newSchema) && Array.isArray(newSchema.schemaElts) && newSchema.schemaElts.length > 0) {
     uncheckedAs('The statements inside CREATE SCHEMA');
     return;
@@ -507,17 +521,24 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     if (!/^[TNX]$/.test(String(alterDomain.subtype)) && !kind?.skip_validation) uncheckedAs('ALTER DOMAIN');
     return;
   }
+  const define = root.DefineStmt;
+  if (isNode(define) && /^OBJECT_(OPERATOR|AGGREGATE)$/.test(String(define.kind))) return uncheckedAs(`CREATE ${String(define.kind).slice(7)}`);
+  const fn = root.CreateFunctionStmt;
+  if (isNode(fn) && POSTGRES_FUNCTIONS.has(strings(fn.funcname).at(-1) ?? '')) return uncheckedAs('A function with the name of a built-in one');
   const node = Object.keys(root)[0] ?? '';
   if (!HARMLESS.has(node)) uncheckedAs(Object.hasOwn(NODE_NAMES, node) ? NODE_NAMES[node]! : 'This statement');
 }
 
-const RUNS_FUNCTIONS = new Set('SelectStmt InsertStmt UpdateStmt DeleteStmt MergeStmt CreateTableAsStmt ExplainStmt DeclareCursorStmt CopyStmt'.split(' '));
-
 /** Function calls that change the session, or that can do anything. */
 function collectCalls(root: AstNode, ctx: Ctx): void {
-  if (!RUNS_FUNCTIONS.has(Object.keys(root)[0] ?? '')) return;
+  // CALL is unchecked as a whole, and the body of a function does not run yet.
+  if (isNode(root.CallStmt) || isNode(root.CreateFunctionStmt)) return;
   const { stmt } = ctx;
   const seen = new Set<string>();
+  const trigger = root.CreateTrigStmt;
+  if (isNode(trigger) && !TRIGGER_FUNCTIONS.test(strings(trigger.funcname).at(-1) ?? '')) {
+    stmt.unchecked.push({ offset: ctx.base, what: 'What the trigger does with later writes' });
+  }
   walk(root, (n) => {
     const target = isNode(n.UpdateStmt) ? relName(n.UpdateStmt.relation) : '';
     if (/^(?:pg_catalog\.)?pg_settings$/.test(target)) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
@@ -541,8 +562,13 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
   });
 }
 
+const TRIGGER_FUNCTIONS = /^(suppress_redundant_updates_trigger|tsvector_update_trigger|tsvector_update_trigger_column)$/;
+
 const UNKNOWN_SETTING =
   'This statement changes a setting whose name cannot be seen. It can change how quotes are read, the schema or the timeouts, so check the rest of the file by hand.';
+
+/** Settings for later connections that change neither the meaning of SQL nor what waits for what. */
+const HARMLESS_SETTINGS = /^(statement_timeout|lock_timeout|idle_in_transaction_session_timeout|idle_session_timeout|work_mem|maintenance_work_mem|application_name|timezone|log_\w+|jit|random_page_cost|effective_\w+)$/;
 
 /** Settings that decide where a string ends, with the values that leave it alone. */
 const QUOTING_SETTINGS: Record<string, RegExp> = {
@@ -559,6 +585,8 @@ function collectSetting(name: string, value: string | null | undefined, local: b
   else if (setting === 'search_path') {
     // New tables go to the first schema of the list.
     if (value === null) return void session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local });
+    // Otherwise pg_catalog comes first on its own.
+    if (/,\s*"?pg_catalog"?\s*(,|$)/i.test(value ?? '')) ctx.stmt.unchecked.push({ offset: ctx.base, what: 'A search_path that hides built-in functions' });
     const first = (value ?? 'public').split(',')[0]!.trim().replace(/^"(.*)"$/, '$1');
     session.push({ effect: 'schema', name: first === 'public' || first === '$user' ? undefined : namePart(first), local });
   } else if (setting === 'session_replication_role') {
@@ -677,7 +705,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   let lock: PgLock = WEAKER_LOCKS[subtype] ?? 'ACCESS EXCLUSIVE';
 
   if (subtype === 'AT_AddColumn' && isNode(def.ColumnDef)) {
-    collectAddColumn(def.ColumnDef, table, ctx, clause, offset);
+    collectAddColumn(def.ColumnDef, table, ctx, clause, offset, Boolean(cmd.missing_ok) || ctx.insideBlock);
   } else if (subtype === 'AT_DropColumn') {
     ops.push({ op: 'drop_column', table, column: name, offset });
   } else if (subtype === 'AT_AlterColumnType' && isNode(def.ColumnDef)) {
@@ -727,7 +755,10 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   } else if (subtype === 'AT_AttachPartition' && isNode(def.PartitionCmd)) {
     // Scanned under this lock, unless a CHECK already proves the bounds.
     locks.push({ table: relName(def.PartitionCmd.name), lock: 'ACCESS EXCLUSIVE', what: 'ATTACH PARTITION' });
+    ops.push({ op: 'link_tables', tables: [table, relName(def.PartitionCmd.name)], offset });
     unchecked.push({ offset, what: 'ATTACH PARTITION' });
+  } else if (subtype === 'AT_AddInherit') {
+    ops.push({ op: 'link_tables', tables: [table, relName(def.RangeVar)], offset });
   } else if (/^AT_Set(Logged|UnLogged|TableSpace|AccessMethod)$/.test(subtype)) {
     const what = { AT_SetLogged: 'SET LOGGED', AT_SetUnLogged: 'SET UNLOGGED', AT_SetTableSpace: 'SET TABLESPACE' }[subtype] ?? 'SET ACCESS METHOD';
     ops.push({ op: 'rewrite', table, kind: 'storage', what, offset });
@@ -739,7 +770,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   locks.push({ table, lock, what: 'ALTER TABLE' });
 }
 
-function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[], offset: number): void {
+function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[], offset: number, ifNotExists: boolean): void {
   const { ops } = ctx.stmt;
   const column = String(def.colname);
   const type = typeOf(def.typeName) ?? { base: 'unknown', args: [] };
@@ -752,7 +783,7 @@ function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[]
   if (serial || has('CONSTR_IDENTITY')) type.autoIncrement = true;
   const generated = has('CONSTR_GENERATED');
   if (generated) type.generated = generated.generated_kind === 'v' ? 'VIRTUAL' : 'STORED';
-  ops.push({ op: 'add_column', table, column, type, offset });
+  ops.push({ op: 'add_column', table, column, type, offset, ...(ifNotExists ? { ifNotExists } : {}) });
 
   const rewrite = (kind: Extract<Statement['ops'][number], { op: 'rewrite' }>['kind'], what: string): void => {
     const defaultRange = defaultValue && rangeAfter(ctx, clause, 'DEFAULT', true, AFTER_DEFAULT);
@@ -834,6 +865,7 @@ function collectFacts(root: AstNode, ctx: Ctx): void {
         table: relName(dml.relation),
         where: whereState(dml.whereClause),
         bounded: boundedColumns(dml.whereClause),
+        ...allWhereSet(dml.whereClause, relName(dml.relation)),
         offset: ctx.base + Math.max(keyword, 0),
       });
       collectPredicates(dml.whereClause, ctx);
@@ -917,6 +949,25 @@ function boundedColumns(where: unknown): string[] {
   return found;
 }
 
+/** id IS NOT NULL, id > 0, or id IN (SELECT id FROM the same table) */
+function allWhereSet(where: unknown, table: string): { allWhereSet?: string } {
+  if (!isNode(where)) return {};
+  const columnOf = (n: unknown): string | undefined => (isNode(n) && isNode(n.ColumnRef) ? strings(n.ColumnRef.fields).at(-1) : undefined);
+  const { NullTest: test, SubLink: link, A_Expr: e } = where;
+  let column: string | undefined;
+  if (isNode(test) && test.nulltesttype === 'IS_NOT_NULL') column = columnOf(test.arg);
+  else if (isNode(link) && link.subLinkType === 'ANY_SUBLINK' && isNode(link.subselect) && isNode(link.subselect.SelectStmt)) {
+    const { fromClause: from, whereClause, limitCount, havingClause } = link.subselect.SelectStmt;
+    const source = Array.isArray(from) && from.length === 1 && isNode(from[0]) ? from[0].RangeVar : undefined;
+    if (isNode(source) && relName(source) === table && !whereClause && !limitCount && !havingClause) column = columnOf(link.testexpr);
+  } else if (isNode(e) && e.kind === 'AEXPR_OP') {
+    const operator = strings(e.name)[0];
+    const limit = numeric(e.rexpr);
+    if (limit !== undefined && (operator === '>' ? limit <= 0 : operator === '>=' && limit <= 1)) column = columnOf(e.lexpr);
+  }
+  return column === undefined ? {} : { allWhereSet: column };
+}
+
 function whereState(where: unknown): 'missing' | 'constant' | 'present' {
   if (!where) return 'missing';
   if (isAlwaysTrue(where)) return 'constant';
@@ -938,6 +989,11 @@ function isAlwaysTrue(node: unknown, depth = 0): boolean {
     const { boolop, args } = node.BoolExpr;
     if (boolop === 'OR_EXPR') return (args as unknown[]).some((a) => isAlwaysTrue(a, depth + 1));
     return boolop === 'AND_EXPR' && (args as unknown[]).every((a) => isAlwaysTrue(a, depth + 1));
+  }
+  const link = node.SubLink;
+  if (isNode(link) && link.subLinkType === 'EXISTS_SUBLINK' && isNode(link.subselect) && isNode(link.subselect.SelectStmt)) {
+    const inner = link.subselect.SelectStmt;
+    return inner.op === 'SETOP_NONE' && !inner.fromClause && !inner.whereClause && !inner.limitCount && !inner.limitOffset && !inner.havingClause;
   }
   const e = node.A_Expr;
   if (!isNode(e) || !/^AEXPR_(OP|LIKE|NOT_DISTINCT)$/.test(String(e.kind)) || !/^(=|<=|>=|~~)$/.test(strings(e.name)[0] ?? '')) return false;
@@ -1065,36 +1121,42 @@ function analyzeDoBlock(text: string, node: AstNode, ctx: Ctx, depth: number): v
     return index;
   };
 
-  walk(parsed, (n) => {
-    const dynamic = n.PLpgSQL_stmt_dynexecute ?? n.PLpgSQL_stmt_dynfors;
-    if (isNode(dynamic)) {
-      const line = typeof dynamic.lineno === 'number' ? dynamic.lineno : 1;
-      unsupported('Dynamic SQL (EXECUTE) cannot be analyzed statically.', ctx.base + lineStart(line));
-      return false;
-    }
-    // FOR loops can also run DML with RETURNING.
-    const exec = n.PLpgSQL_stmt_execsql ?? n.PLpgSQL_stmt_fors ?? n.PLpgSQL_stmt_perform;
-    if (!isNode(exec)) return;
-    const holder = exec.sqlstmt ?? exec.query ?? exec.expr;
-    const expr = isNode(holder) && isNode(holder.PLpgSQL_expr) ? holder.PLpgSQL_expr : undefined;
-    const query = typeof expr?.query === 'string' ? expr.query : undefined;
+  const analyze = (expr: AstNode, line: number): void => {
+    const query = typeof expr.query === 'string' ? expr.query : undefined;
     if (query === undefined) return;
-    const from = lineStart(typeof exec.lineno === 'number' ? exec.lineno : 1);
+    const from = lineStart(line);
     const found = bodyStart < 0 ? -1 : text.indexOf(query, from);
     const inner = ctx.base + (found >= 0 ? found : from);
-    try {
-      const sub = adapt(query, inner, depth + 1);
-      ctx.stmt.ops.push(...sub.ops);
-      ctx.stmt.facts.push(...sub.facts);
-      ctx.stmt.locks.push(...sub.locks);
-      ctx.stmt.session.push(...sub.session);
-      ctx.stmt.unanalyzed.push(...sub.unanalyzed);
-      ctx.stmt.unchecked.push(...sub.unchecked);
-      ctx.stmt.noTransaction.push(...sub.noTransaction);
-      ctx.stmt.long.push(...sub.long);
-    } catch (e) {
-      unsupported(e instanceof SqlParseError ? e.reason : 'This statement could not be parsed.', inner);
+    const add = (code: string, isStatement: boolean): void => {
+      try {
+        const sub = adapt(code, inner, depth + 1);
+        for (const list of ['session', 'unanalyzed', 'unchecked'] as const) (ctx.stmt[list] as unknown[]).push(...sub[list]);
+        if (!isStatement) return;
+        for (const list of ['ops', 'facts', 'locks', 'noTransaction', 'long'] as const) (ctx.stmt[list] as unknown[]).push(...sub[list]);
+      } catch (e) {
+        unsupported(e instanceof SqlParseError ? e.reason : 'This statement could not be parsed.', inner);
+      }
+    };
+    // 0: a statement, 2: an expression, 3 and up: target := expression
+    if (expr.parseMode === undefined || expr.parseMode === 0) return add(query, true);
+    if (expr.parseMode === 2) return add(`SELECT ${query}`, false);
+    const [, target = '', value] = /^([^=]*?):?=([^]*)$/.exec(query) ?? [];
+    if (value === undefined || target.includes('(')) return unsupported('This assignment cannot be analyzed.', inner);
+    add(`SELECT ${value}`, false);
+  };
+
+  // Every expression of the block can call a function, whatever kind of statement holds it.
+  const visit = (node: unknown, line: number): void => {
+    if (Array.isArray(node)) return node.forEach((n) => visit(n, line));
+    if (!isNode(node)) return;
+    const at = typeof node.lineno === 'number' ? node.lineno : line;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'PLpgSQL_expr' && isNode(value)) analyze(value, at);
+      else if (/^PLpgSQL_stmt_dyn(execute|fors)$/.test(key) || key === 'dynquery') {
+        unsupported('Dynamic SQL (EXECUTE) cannot be analyzed statically.', ctx.base + lineStart(isNode(value) && typeof value.lineno === 'number' ? value.lineno : at));
+        if (isNode(value)) visit(value.body, at);
+      } else if (typeof value === 'object') visit(value, at);
     }
-    return;
-  });
+  };
+  visit(parsed, 1);
 }

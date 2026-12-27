@@ -79,11 +79,11 @@ Without `--version` the oldest supported release is assumed (MySQL 8.0.0, Postgr
 
 A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. Tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
 
-A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by `-- lock-lint-no-transaction`.
+A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by `-- lock-lint-no-transaction`. If the setting says `true` and a comment says otherwise, a lock that would last is still listed and the verdict is `acknowledged`.
 
 ### Placeholders
 
-`${name}`, as Flyway writes it, gets its value from `--placeholder schema=app` or from `"placeholders": { "schema": "app" }` in the configuration. A statement with an unknown one is a `PARSE_ERROR` that names it. Values become part of the SQL, so do not pass secrets.
+`${name}`, as Flyway writes it, gets its value from `--placeholder schema=app` or from `"placeholders": { "schema": "app" }` in the configuration. A statement with an unknown one is a `PARSE_ERROR` that names it, or unchecked when it stands inside a string. Values become part of the SQL, so do not pass secrets.
 
 ## MCP server for AI coding agents
 
@@ -155,7 +155,7 @@ Every result has a `verdict`, so "nothing found" is never confused with "nothing
 | `unchecked` | Nothing was found, but some statements have no rule or call an unknown function. Each one is listed as `UNCHECKED_STATEMENT` (info). Also when a finding was lowered to a hint, because the table may be new |
 | `unsafe` | At least one error or warning |
 
-Findings that comments hide are listed under `ignored`. A rule that the configuration switches `off` is the policy of the team: it is not listed and does not change the verdict. Exit codes follow `--fail-on`, not the verdict.
+Findings that comments hide are listed under `ignored`. A rule that the configuration switches `off` is the policy of the team: it is not listed and does not change the verdict. Only `UNCHECKED_STATEMENT` still counts when it is off. Exit codes follow `--fail-on`, not the verdict.
 
 ### Suggested SQL
 
@@ -210,7 +210,8 @@ steps:
 - MySQL `CREATE PROCEDURE` and compound triggers are reported as `PARSE_ERROR`.
 - PostgreSQL syntax is parsed with the PostgreSQL 18 grammar, so syntax that is too new for your server is not reported.
 - One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. A CLI run may take up to 5 minutes. After that it is reported as not checked. A small file can need more than 100 MB of memory, because the parsers themselves are large.
-- What a function, procedure or trigger of your own does is not known. Calls of your own functions are listed as unchecked, triggers are not.
+- What a function or trigger of your own does is not known, so calling one or creating a trigger is `unchecked`. Code that already sits in the database behind an existing trigger, view, operator, cast or an overloaded built-in name cannot be seen in the SQL.
+- A `WHERE` counts as selective unless it is clearly true for every row, such as `id IS NOT NULL` or `id > 0`.
 - MariaDB, Aurora-specific DDL and other forks are not verified.
 
 ## Alternatives

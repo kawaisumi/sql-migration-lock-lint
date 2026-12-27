@@ -84,8 +84,7 @@ export function lint(source: string, options: LintOptions): LintResult {
   const newTables = new Map<string, 'new' | 'maybe'>();
   const newIndexes = new Set<string>();
   /** Columns that this file adds to existing tables. */
-  const newColumns = new Set<string>();
-  const columnKey = (table: string, column: string): string => `${history.resolve(table)}\0${column.toLowerCase()}`;
+  const newColumns = new Map<string, Set<string>>();
   const diagnostics: Diagnostic[] = [];
   const ignored: IgnoredFinding[] = [];
   const merged = new Map<string, Diagnostic>();
@@ -95,7 +94,11 @@ export function lint(source: string, options: LintOptions): LintResult {
   const report = (ruleId: string, defaultSeverity: Severity, f: Finding, end: number, raw?: RawStatement): void => {
     const setting = settings[ruleId];
     const configured = Array.isArray(setting) ? setting[0] : setting;
-    if (configured === 'off') return;
+    if (configured === 'off') {
+      // Unlike a rule, this one says what the verdict is worth.
+      uncertain ||= ruleId === UNCHECKED_STATEMENT;
+      return;
+    }
     const mayBeNew = f.table !== undefined && newTables.get(history.resolve(f.table)) === 'maybe';
     const own = f.severity ?? defaultSeverity;
     const natural = mayBeNew && !FIXED_SEVERITY.has(ruleId) ? LOWER[own] : own;
@@ -168,7 +171,9 @@ export function lint(source: string, options: LintOptions): LintResult {
   const mayBeWrapped = dialect === 'postgres' && mode === 'migration' && !comments.some((c) => OPTS_OUT.test(c.text));
   let assumedTransaction = mayBeWrapped && options.singleTransaction === true;
   // CONCURRENTLY fails in a transaction, so a file with it is not wrapped in one.
-  let maybeTransaction = mayBeWrapped && options.singleTransaction === undefined && !/\bconcurrently\b/i.test(sql);
+  // A comment that contradicts the setting does not hide what it is about.
+  const optedOut = !mayBeWrapped && dialect === 'postgres' && mode === 'migration' && options.singleTransaction === true;
+  let maybeTransaction = (optedOut || (mayBeWrapped && options.singleTransaction === undefined)) && !/\bconcurrently\b/i.test(sql);
   let inTransaction = assumedTransaction;
   let heldLocks: HeldLock[] = [];
   let untilCommit: string[] = [];
@@ -213,6 +218,9 @@ export function lint(source: string, options: LintOptions): LintResult {
       continue;
     }
     for (const u of stmt.unanalyzed) parseError(raw, u.reason, u.offset);
+    const open = raw.tokens.find((t) => (t.type === 'string' || t.type === 'quoted') && findPlaceholder(t.raw) !== undefined);
+    // The value could end the string.
+    if (open) stmt.unchecked.push({ offset: open.start, what: 'A string or quoted name with a ${placeholder} of unknown value' });
     for (const u of stmt.unchecked) {
       report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end, raw);
     }
@@ -232,11 +240,12 @@ export function lint(source: string, options: LintOptions): LintResult {
         history,
         reported,
         isNewTable: (t) => newTables.get(history.resolve(t)) === 'new',
-        isNewColumn: (t, c) => newColumns.has(columnKey(t, c)),
+        isNewColumn: (t, c) => newColumns.get(history.resolve(t))?.has(c.toLowerCase()) === true,
         isNewIndex: (n) => newIndexes.has(n),
         inTransaction,
         assumedTransaction,
         maybeTransaction,
+        optedOut,
         heldLocks,
         following: (count) => following(index, count),
         isDown: options.isDown === true,
@@ -279,10 +288,22 @@ export function lint(source: string, options: LintOptions): LintResult {
         newTables.delete(from);
         newTables.delete(to);
         if (state) newTables.set(to, state);
+        newColumns.delete(from);
+        newColumns.delete(to);
+      }
+      if (op.op === 'link_tables' && op.tables.some((t) => newTables.get(history.resolve(t)) !== 'new')) {
+        // Other new tables may be linked to these, so none of them can be told apart any more.
+        newTables.clear();
       }
       if (op.op === 'drop_table') for (const t of op.tables) newTables.delete(history.resolve(t));
       history.apply(op);
-      if (op.op === 'add_column' && !newTables.has(history.resolve(op.table))) newColumns.add(columnKey(op.table, op.column));
+      if (op.op === 'add_column' && !op.ifNotExists) {
+        const table = history.resolve(op.table);
+        newColumns.set(table, (newColumns.get(table) ?? new Set()).add(op.column.toLowerCase()));
+      } else if (op.op === 'drop_column' || op.op === 'rename_column' || (op.op === 'change_type' && op.newName !== undefined)) {
+        // The name can now stand for another column.
+        newColumns.get(history.resolve(op.table))?.delete(op.column.toLowerCase());
+      }
       if (op.op === 'create_table') {
         if (op.untilCommit) untilCommit.push(op.table);
         const table = history.resolve(op.table);
@@ -343,8 +364,8 @@ export function lint(source: string, options: LintOptions): LintResult {
           useSchema(undefined);
         }
       } else if (s.effect === 'variable') {
-        // The name can be written with escapes, which are not resolved here.
-        if (s.name.includes('\\')) savedModes.clear();
+        // Escapes are not resolved here, and for the server "ö" and "o" are the same letter.
+        if (!/^[\x20-\x5b\x5d-\x7e]*$/.test(s.name)) savedModes.clear();
         else if (s.saves) savedModes.add(s.name);
         else savedModes.delete(s.name);
       } else if (s.effect === 'restore_sql_mode') {

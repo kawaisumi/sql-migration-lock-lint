@@ -184,12 +184,16 @@ export type DdlOp = OpBase &
       }
     | { op: 'create_domain'; name: string; constrained: boolean }
     | { op: 'drop_table'; tables: string[]; temporary?: boolean }
-    | { op: 'truncate'; tables: string[] }
+    | { op: 'truncate'; tables: string[]; cascade?: boolean }
+    /** Inheritance or partitions: a change of one table now reaches the others. */
+    | { op: 'link_tables'; tables: string[] }
     /** A database, schema or partition. */
     | { op: 'drop_data'; what: string; name?: string }
     | { op: 'rename_table'; from: string; to: string }
     | {
         op: 'add_column';
+        /** The column may have existed before: IF NOT EXISTS, or added inside a DO block. */
+        ifNotExists?: boolean;
         table: string;
         column: string;
         type?: ColumnType;
@@ -262,7 +266,7 @@ export type DdlOp = OpBase &
 
 export type QueryFact = OpBase &
   (
-    | { fact: 'dml'; verb: 'UPDATE' | 'DELETE'; table: string; where: 'missing' | 'constant' | 'present'; /** Columns compared with a constant, a list or a range (PostgreSQL). */ bounded?: string[] }
+    | { fact: 'dml'; verb: 'UPDATE' | 'DELETE'; table: string; where: 'missing' | 'constant' | 'present'; /** Columns compared with a constant, a list or a range (PostgreSQL). */ bounded?: string[]; /** The condition holds for every row in which this column is set. */ allWhereSet?: string }
     | { fact: 'function_on_column'; fn: string; column: string; operator: string }
     | { fact: 'leading_wildcard'; column: string; operator: string }
     | {

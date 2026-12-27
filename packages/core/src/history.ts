@@ -142,6 +142,7 @@ export class SchemaHistory {
         break;
       }
       case 'add_column':
+        if (op.ifNotExists && this.table(op.table)?.columns?.has(op.column.toLowerCase())) break;
         if (op.type) this.table(op.table)?.columns?.set(op.column.toLowerCase(), op.type);
         break;
       case 'drop_column': {

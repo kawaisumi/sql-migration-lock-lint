@@ -43,6 +43,8 @@ export interface RuleContext {
   assumedTransaction: boolean;
   /** Nobody said whether the migration tool opens a transaction. heldLocks is filled as if it did. */
   maybeTransaction: boolean;
+  /** A comment in the file switches the transaction off, against the setting. */
+  optedOut: boolean;
   /** Locks on existing tables that block writes and that this transaction already holds. */
   heldLocks: readonly HeldLock[];
   /** The next statements of the file, as far as they can be parsed. */

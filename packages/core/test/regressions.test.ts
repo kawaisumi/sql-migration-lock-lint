@@ -327,7 +327,10 @@ describe('the transaction around a statement', () => {
     expect(one(FK, pg, 'pg/long-lock-in-transaction').message).toContain('If the migration tool');
   });
   it.each(['-- lock-lint-no-transaction', '-- +goose NO TRANSACTION', '-- migrate:up transaction:false', '-- +migrate Up notransaction', '-- atlas:txmode none'])('%s opts out', (comment) => {
-    expect(found({ ...pg, singleTransaction: true }, `${comment}\n${FK}`)).toEqual([]);
+    // The comment contradicts the setting, so the result is not simply safe.
+    expect(found({ ...pg, singleTransaction: true }, `${comment}\n${FK}`)).toEqual(['info pg/long-lock-in-transaction']);
+    expect(lint(`${comment}\n${FK}`, { ...pg, singleTransaction: true }).verdict).toBe('acknowledged');
+    expect(found(pg, `${comment}\n${FK}`)).toEqual([]);
   });
   it('a file with CONCURRENTLY cannot be wrapped, so there is no hint', () => {
     expect(found(pg, `${FK}\nCREATE INDEX CONCURRENTLY i ON o (a);`)).toEqual([]);
@@ -447,4 +450,83 @@ it('MySQL parsing has a budget, whatever is nested', () => {
       expect(performance.now() - start, open).toBeLessThan(1500);
     }
   }
+});
+
+describe('third attack test', () => {
+  const verdict = (sql: string, o: LintOptions = pg): string => lint(sql, o).verdict;
+  const block = (body: string, declare = ''): string => `DO $$ ${declare && `DECLARE ${declare} `}BEGIN ${body} END $$;`;
+
+  it.each([
+    block('x := f();', 'x int;'),
+    block('NULL;', 'x int := f();'),
+    block('NULL;', 'c CURSOR FOR SELECT f();'),
+    block('IF f() > 0 THEN NULL; END IF;'),
+    block("RAISE NOTICE '%', f();"),
+    block('FOR i IN 1..f() LOOP NULL; END LOOP;'),
+    block('WHILE f() > 0 LOOP NULL; END LOOP;'),
+    block('ASSERT f() > 0;'),
+    block('OPEN c FOR SELECT f();', 'c refcursor;'),
+    block('CALL p();'),
+    'CREATE TABLE k (a int); ALTER TABLE k ADD COLUMN b int DEFAULT f();',
+    'CREATE TABLE k (a int); ALTER TABLE k ALTER a TYPE text USING f()::text;',
+    'CREATE TABLE k (a int, b int DEFAULT f());',
+    'CREATE TABLE k (a int CHECK (g(a)));',
+    'CREATE TABLE k (a int); CREATE TRIGGER t BEFORE INSERT ON k FOR EACH ROW EXECUTE FUNCTION tf();',
+    'CREATE FUNCTION lower(int) RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;',
+    'CREATE OPERATOR @@@ (leftarg = int, rightarg = int, function = g);',
+    'CREATE CAST (ct AS int) WITH FUNCTION g(ct);',
+    'CREATE DOMAIN d AS int CHECK (g(VALUE));',
+    'CREATE VIEW v AS SELECT f() AS x;',
+    "SET search_path = evil, pg_catalog; SELECT lower('a');",
+    "ALTER ROLE CURRENT_USER SET search_path = evil;",
+    'SELECT pg_sleep(1000);',
+  ])('own code is not called safe: %s', (sql) => expect(verdict(sql)).toBe('unchecked'));
+
+  it('ordinary blocks and defaults stay safe', () => {
+    expect(verdict(block('x := lower(y) || 1; IF x IS NULL THEN RAISE NOTICE \'%\', x; END IF; a[1] := 2; FOR i IN 1..3 LOOP NULL; END LOOP;', 'x text; y text := \'a\'; a int[];'))).toBe('safe');
+    expect(verdict('CREATE TABLE k (id uuid DEFAULT gen_random_uuid(), at timestamptz DEFAULT now());')).toBe('safe');
+    expect(verdict('ALTER ROLE app SET statement_timeout = 5000;')).toBe('safe');
+  });
+
+  it.each([
+    [block("x := set_config('standard_conforming_strings', 'off', false);", 'x text;'), pg],
+    [block("OPEN c FOR EXECUTE 'SELECT 1';", 'c refcursor;'), pg],
+    ['ALTER ROLE CURRENT_USER SET standard_conforming_strings = off;', pg],
+    ['ALTER DATABASE d SET standard_conforming_strings = off;', pg],
+    ["SET @OLD = @@sql_mode; SET @ÖLD = 'NO_BACKSLASH_ESCAPES'; SET sql_mode = @OLD;", my],
+  ])('no way around the quoting mode: %s', (sql, o) => expect(all(sql, o).map((d) => d.ruleId)).toContain('PARSE_ERROR'));
+
+  it.each([
+    'ALTER TABLE users ADD COLUMN IF NOT EXISTS a int; ALTER TABLE users DROP COLUMN a;',
+    `${block('ALTER TABLE users ADD COLUMN a int; EXCEPTION WHEN duplicate_column THEN NULL;')} ALTER TABLE users DROP COLUMN a;`,
+    'ALTER TABLE users ADD COLUMN a int; ALTER TABLE users RENAME a TO b; ALTER TABLE users RENAME old TO a; ALTER TABLE users DROP COLUMN a;',
+    'CREATE TABLE n (id int); ALTER TABLE users INHERIT n; TRUNCATE n;',
+    'CREATE TABLE m (id int); CREATE TABLE n (id int); ALTER TABLE m INHERIT n; ALTER TABLE users INHERIT m; TRUNCATE n;',
+    'CREATE TABLE n (id int); ALTER TABLE n ATTACH PARTITION users DEFAULT; DROP TABLE n;',
+    'CREATE TABLE n (id int PRIMARY KEY); TRUNCATE n CASCADE;',
+    'CREATE SCHEMA AUTHORIZATION CURRENT_USER; CREATE TABLE users (id int); TRUNCATE public.users;',
+  ])('what looks new can be old: %s', (sql) => expect(all(sql, pg).map((d) => d.ruleId)).toContain('sql/data-loss'));
+
+  it('a WHERE that every row meets', () => {
+    for (const o of [my, pg]) {
+      for (const where of ['id IS NOT NULL', 'id IN (SELECT id FROM users)', 'EXISTS (SELECT 1)', 'id > 0', 'id >= 1']) {
+        expect(all(`DELETE FROM users WHERE ${where};`, o).map((d) => d.ruleId), where).toEqual(['sql/dml-without-where']);
+      }
+      for (const where of ['deleted_at IS NOT NULL', 'id IN (SELECT id FROM old)', 'EXISTS (SELECT 1 FROM t WHERE t.id = users.id)', 'id > 100', 'amount > 0']) {
+        expect(all(`DELETE FROM users WHERE ${where};`, o), where).toEqual([]);
+      }
+    }
+  });
+
+  it('settings of the whole server, waiting functions and switched off checks', () => {
+    for (const sql of ['SET GLOBAL read_only = 1;', 'SET PERSIST max_connections = 1;', 'SELECT GET_LOCK("a", 99);', 'SELECT SLEEP(1000);']) {
+      expect(verdict(sql, my), sql).toBe('unchecked');
+    }
+    expect(verdict('SET @@GLOBAL.super_read_only = ON;', my)).not.toBe('safe');
+    expect(verdict('SELECT f();', { ...pg, rules: { UNCHECKED_STATEMENT: 'off' } })).toBe('unchecked');
+  });
+  it('a placeholder without a value inside a string', () => {
+    for (const o of [my, pg]) expect(verdict("INSERT INTO t (a) VALUES ('${env}');", o)).toBe('unchecked');
+    expect(verdict("INSERT INTO t (a) VALUES ('${env}');", { ...pg, placeholders: { env: 'prod' } })).toBe('safe');
+  });
 });

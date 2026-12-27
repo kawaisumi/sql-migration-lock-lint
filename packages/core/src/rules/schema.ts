@@ -38,9 +38,10 @@ function lossOf(op: DdlOp, ctx: RuleContext): Loss | undefined {
       return { message: `DROP TABLE deletes ${names}${existing.length > 5 ? ` and ${existing.length - 5} more tables` : ''} and all rows.` };
     }
     case 'truncate': {
-      const existing = op.tables.filter((t) => !ctx.isNewTable(t));
+      // CASCADE also empties every table with a foreign key to it.
+      const existing = op.tables.filter((t) => op.cascade || !ctx.isNewTable(t));
       if (existing.length === 0) return undefined;
-      return { message: `TRUNCATE deletes all rows of ${existing.slice(0, 5).map(displayName).join(', ')}.` };
+      return { message: `TRUNCATE deletes all rows of ${existing.slice(0, 5).map(displayName).join(', ')}${op.cascade ? ' and of every table that refers to it' : ''}.` };
     }
     case 'drop_column':
       if (ctx.isNewTable(op.table) || ctx.isNewColumn(op.table, op.column)) return undefined;

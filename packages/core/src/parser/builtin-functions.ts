@@ -3,7 +3,8 @@
  * session state. Taken from pg_proc of PostgreSQL 18 and the help tables of
  * MySQL 8.4. A call to any other function may do anything, so the statement is
  * reported as unchecked. Functions that run SQL given as text, such as
- * query_to_xml() and ts_stat(), are left out on purpose.
+ * query_to_xml() and ts_stat(), and functions that wait, such as pg_sleep()
+ * and get_lock(), are left out on purpose.
  */
 export const POSTGRES_FUNCTIONS = new Set(
   (
@@ -35,9 +36,9 @@ export const POSTGRES_FUNCTIONS = new Set(
     'lower_inc lower_inf lpad lseg ltrim macaddr macaddr8 macaddr8_set7bit make_date make_interval make_time make_timestamp ' +
     'make_timestamptz makeaclitem masklen max md5 min min_scale mod mode money multirange name netmask network nextval normalize now ' +
     'npoints nth_value ntile nullif num_nonnulls num_nulls numeric nummultirange numnode numrange obj_description octet_length oid ' +
-    'oidvectortypes overlaps overlay parse_ident path percent_rank percentile_cont percentile_disc pg_advisory_lock ' +
-    'pg_advisory_lock_shared pg_advisory_unlock pg_advisory_unlock_all pg_advisory_unlock_shared pg_advisory_xact_lock ' +
-    'pg_advisory_xact_lock_shared pg_backend_pid pg_blocking_pids pg_char_to_encoding pg_client_encoding pg_collation_for ' +
+    'oidvectortypes overlaps overlay parse_ident path percent_rank percentile_cont percentile_disc ' +
+    'pg_advisory_unlock pg_advisory_unlock_all pg_advisory_unlock_shared ' +
+    'pg_backend_pid pg_blocking_pids pg_char_to_encoding pg_client_encoding pg_collation_for ' +
     'pg_collation_is_visible pg_column_compression pg_column_size pg_conversion_is_visible pg_current_snapshot pg_current_wal_lsn ' +
     'pg_current_xact_id pg_current_xact_id_if_assigned pg_database_size pg_describe_object pg_encoding_max_length pg_encoding_to_char ' +
     'pg_function_is_visible pg_get_acl pg_get_aios pg_get_catalog_foreign_keys pg_get_constraintdef pg_get_expr ' +
@@ -49,8 +50,8 @@ export const POSTGRES_FUNCTIONS = new Set(
     'pg_identify_object pg_identify_object_as_address pg_indexes_size pg_input_error_info pg_input_is_valid pg_is_in_recovery ' +
     'pg_my_temp_schema pg_notify pg_opclass_is_visible pg_operator_is_visible pg_opfamily_is_visible pg_partition_ancestors ' +
     'pg_partition_root pg_partition_tree pg_postmaster_start_time pg_relation_is_publishable pg_relation_is_updatable pg_relation_size ' +
-    'pg_safe_snapshot_blocking_pids pg_sequence_last_value pg_sequence_parameters pg_size_bytes pg_size_pretty pg_sleep pg_sleep_for ' +
-    'pg_sleep_until pg_table_is_visible pg_table_size pg_tablespace_size pg_total_relation_size pg_trigger_depth pg_try_advisory_lock ' +
+    'pg_safe_snapshot_blocking_pids pg_sequence_last_value pg_sequence_parameters pg_size_bytes pg_size_pretty ' +
+    'pg_table_is_visible pg_table_size pg_tablespace_size pg_total_relation_size pg_trigger_depth pg_try_advisory_lock ' +
     'pg_try_advisory_lock_shared pg_try_advisory_xact_lock pg_try_advisory_xact_lock_shared pg_ts_config_is_visible ' +
     'pg_ts_dict_is_visible pg_ts_parser_is_visible pg_ts_template_is_visible pg_type_is_visible pg_typeof phraseto_tsquery pi ' +
     'plainto_tsquery point polygon position pow power querytree quote_ident quote_literal quote_nullable radians radius random ' +
@@ -74,12 +75,12 @@ export const POSTGRES_FUNCTIONS = new Set(
 
 export const MYSQL_FUNCTIONS = new Set(
   (
-    'date time timestamp exists binary replace repeat abs acos adddate addtime aes_decrypt aes_encrypt any_value ascii asin atan atan2 avg benchmark bin bin_to_uuid bit_and bit_count ' +
+    'date time timestamp exists binary replace repeat abs acos adddate addtime aes_decrypt aes_encrypt any_value ascii asin atan atan2 avg bin bin_to_uuid bit_and bit_count ' +
     'bit_length bit_or bit_xor cast ceil ceiling char char_length character_length charset coalesce coercibility collation compress ' +
     'concat concat_ws connection_id conv convert convert_tz cos cot count crc32 cume_dist curdate current_date current_role ' +
     'current_time current_timestamp current_user curtime database date_add date_format date_sub datediff day dayname dayofmonth ' +
     'dayofweek dayofyear default degrees dense_rank elt exp export_set extract extractvalue field find_in_set first_value floor format ' +
-    'format_bytes format_pico_time found_rows from_base64 from_days from_unixtime geometrycollection get_format get_lock greatest ' +
+    'format_bytes format_pico_time found_rows from_base64 from_days from_unixtime geometrycollection get_format greatest ' +
     'group_concat grouping gtid_subset gtid_subtract hex hour icu_version if ifnull inet6_aton inet6_ntoa inet_aton inet_ntoa insert ' +
     'instr interval is_free_lock is_ipv4 is_ipv4_compat is_ipv4_mapped is_ipv6 is_used_lock is_uuid isnull json_array json_array_append ' +
     'json_array_insert json_arrayagg json_contains json_contains_path json_depth json_extract json_insert json_keys json_length ' +
@@ -91,7 +92,7 @@ export const MYSQL_FUNCTIONS = new Set(
     'minute mod month monthname multilinestring multipoint multipolygon name_const now nth_value ntile nullif oct octet_length ' +
     'percent_rank period_add period_diff pi point polygon position pow power ps_current_thread_id ps_thread_id quarter quote radians ' +
     'rand random_bytes rank regexp_instr regexp_like regexp_replace regexp_substr release_all_locks release_lock reverse right round ' +
-    'row_count row_number rpad rtrim schema sec_to_time second session_user sha1 sha2 sign sin sleep soundex source_pos_wait space sqrt ' +
+    'row_count row_number rpad rtrim schema sec_to_time second session_user sha1 sha2 sign sin soundex source_pos_wait space sqrt ' +
     'st_area st_asbinary st_asgeojson st_astext st_buffer st_buffer_strategy st_centroid st_collect st_contains st_convexhull ' +
     'st_crosses st_difference st_dimension st_disjoint st_distance st_distance_sphere st_endpoint st_envelope st_equals st_exteriorring ' +
     'st_frechetdistance st_geohash st_geomcollfromtext st_geomcollfromwkb st_geometryn st_geometrytype st_geomfromgeojson ' +

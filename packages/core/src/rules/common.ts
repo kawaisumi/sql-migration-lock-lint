@@ -34,9 +34,12 @@ export const dmlWithoutWhere: Rule = {
       'https://www.postgresql.org/docs/current/explicit-locking.html#LOCKING-ROWS',
     ],
   }),
-  check(stmt) {
+  check(stmt, ctx) {
+    const isAlwaysSet = (table: string, column: string): boolean =>
+      (ctx.history.isPrimaryKey(table, column) ?? column.toLowerCase() === 'id') || ctx.history.columnType(table, column)?.notNull === true;
     return stmt.facts.flatMap((f): Finding[] => {
-      if (f.fact !== 'dml' || f.where === 'present') return [];
+      if (f.fact !== 'dml') return [];
+      if (f.where === 'present' && !(f.allWhereSet !== undefined && isAlwaysSet(f.table, f.allWhereSet))) return [];
       const table = quoteName(f.table, stmt.dialect);
       const range = 'WHERE <primary key> BETWEEN <first id> AND <last id>;';
       const batch = f.verb === 'DELETE' ? `DELETE FROM ${table} ${range}` : `UPDATE ${table} SET <your assignments> ${range}`;

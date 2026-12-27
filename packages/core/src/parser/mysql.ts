@@ -164,6 +164,9 @@ function collectQuoting(raw: RawStatement, stmt: Statement): void {
       const target = part.slice(0, at).filter((t) => t.text !== ':');
       const value = part.slice(at + 1);
       const name = plain(target.at(-1));
+      if (name !== 'SQL_MODE' && target.some((t, i) => i < target.length - 1 && /^(GLOBAL|PERSIST|PERSIST_ONLY)$/.test(plain(t)))) {
+        stmt.unchecked.push({ offset: raw.start, what: 'A setting for the whole server' });
+      }
       if (target.length === 2 && target[0]!.text === '@') {
         // SET @OLD_SQL_MODE = @@SQL_MODE
         assigned.add(name);
@@ -415,6 +418,7 @@ function collectFacts(ast: unknown, raw: RawStatement, facts: QueryFact[]): void
         verb,
         table: tableName(Array.isArray(targets) ? targets[0] : targets),
         where: whereState(n.where),
+        ...allWhereSet(n.where, tableName(Array.isArray(targets) ? targets[0] : targets)),
         offset: at,
       });
       collectPredicates(n.where, abs, facts);
@@ -497,11 +501,34 @@ function isAlwaysTrue(node: unknown, depth = 0): boolean {
   if (!isNode(node) || depth > 50) return false;
   if (node.type === 'bool') return node.value === true;
   if (node.type === 'number') return Number(node.value) !== 0;
+  if (isEmptyExists(node)) return true;
   if (node.type !== 'binary_expr') return false;
   const { operator, left, right } = node;
   if (operator === 'OR' || operator === '||') return isAlwaysTrue(left, depth + 1) || isAlwaysTrue(right, depth + 1);
   if (operator === 'AND' || operator === '&&') return isAlwaysTrue(left, depth + 1) && isAlwaysTrue(right, depth + 1);
   return /^(=|<=|>=|<=>|LIKE)$/.test(String(operator)) && sameOperand(left, right);
+}
+
+/** id IS NOT NULL, id > 0, or id IN (SELECT id FROM the same table) */
+function allWhereSet(where: unknown, table: string): { allWhereSet?: string } {
+  if (!isNode(where) || where.type !== 'binary_expr' || !isNode(where.left) || where.left.type !== 'column_ref' || !isNode(where.right)) return {};
+  const column = columnIn(where.left);
+  const { operator, right } = where;
+  const list = right.type === 'expr_list' && Array.isArray(right.value) ? right.value : [];
+  const inner = isNode(list[0]) ? list[0].ast : undefined;
+  const from = isNode(inner) && Array.isArray(inner.from) && inner.from.length === 1 ? inner.from[0] : undefined;
+  const holds =
+    (operator === 'IS NOT' && right.type === 'null') ||
+    ((operator === '>' || operator === '>=') && right.type === 'number' && Number(right.value) <= (operator === '>' ? 0 : 1)) ||
+    (operator === 'IN' && isNode(inner) && !inner.where && !inner.limit && isNode(from) && tableName(from) === table);
+  return holds && column !== undefined ? { allWhereSet: column } : {};
+}
+
+/** EXISTS (SELECT 1), without a table */
+function isEmptyExists(node: AstNode): boolean {
+  if (node.type !== 'function' || !/^EXISTS$/i.test(functionName(node)) || !isNode(node.args) || !Array.isArray(node.args.value)) return false;
+  const inner = isNode(node.args.value[0]) ? node.args.value[0].ast : undefined;
+  return isNode(inner) && inner.type === 'select' && !inner.from && !inner.where && !inner.limit && !inner.having;
 }
 
 function sameOperand(a: unknown, b: unknown): boolean {

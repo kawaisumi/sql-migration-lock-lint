@@ -738,11 +738,12 @@ export const longLockInTransaction: Rule = {
       return [
         {
           offset: s.offset,
+          ...(maybe && ctx.optedOut ? { acknowledged: true as const } : {}),
           severity: maybe ? 'info' : s.certain ? 'error' : 'warning',
           merge: `${worst.table}\0${worst.lock}`,
           message: maybe ? `If the migration tool runs this file in one transaction: ${message}` : message,
           reason: maybe
-            ? `PostgreSQL keeps ${article(worst.lock)} lock until COMMIT. Most migration tools open a transaction for each file. Set singleTransaction to true or false to get a definite answer.`
+            ? `PostgreSQL keeps ${article(worst.lock)} lock until COMMIT. ${ctx.optedOut ? 'singleTransaction is set, but a comment in the file says that it runs without a transaction.' : 'Most migration tools open a transaction for each file. Set singleTransaction to true or false to get a definite answer.'}`
             : `All of it is one transaction${ctx.assumedTransaction && own.length === 0 ? ' (singleTransaction is set)' : ''}, and PostgreSQL keeps ${article(worst.lock)} lock until COMMIT.`,
           lockImpact: {
             level,
