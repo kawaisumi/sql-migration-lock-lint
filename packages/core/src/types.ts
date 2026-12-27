@@ -183,7 +183,7 @@ export type DdlOp = OpBase &
         compressed?: boolean;
       }
     | { op: 'create_domain'; name: string; constrained: boolean }
-    | { op: 'drop_table'; tables: string[]; temporary?: boolean }
+    | { op: 'drop_table'; tables: string[]; temporary?: boolean; cascade?: boolean }
     | { op: 'truncate'; tables: string[]; cascade?: boolean }
     /** Inheritance or partitions: a change of one table now reaches the others. */
     | { op: 'link_tables'; tables: string[] }
@@ -203,7 +203,7 @@ export type DdlOp = OpBase &
         /** DEFAULT (expression) in MySQL. */
         expressionDefault?: boolean;
       }
-    | { op: 'drop_column'; table: string; column: string }
+    | { op: 'drop_column'; table: string; column: string; cascade?: boolean }
     | { op: 'rename_column'; table: string; column: string; to: string }
     | {
         op: 'change_type';
@@ -238,7 +238,8 @@ export type DdlOp = OpBase &
       }
     | { op: 'validate_constraint'; table: string; name: string }
     | { op: 'drop_constraint'; table: string; name: string }
-    | { op: 'create_index'; table: string; name?: string; concurrently: boolean; expressions: string[]; index?: IndexDef }
+    | { op: 'create_index'; table: string; name?: string; ifNotExists?: boolean; concurrently: boolean; expressions: string[]; index?: IndexDef }
+    | { op: 'rename_index'; from: string; to: string }
     | { op: 'drop_index'; names: string[]; concurrently: boolean }
     /** PostgreSQL rewrite or rebuild under a lock that blocks reads. */
     | {
@@ -334,7 +335,8 @@ export interface Statement {
   /** Problems found while adapting, for example dynamic SQL in a DO block. */
   unanalyzed: { offset: number; reason: string }[];
   /** Valid parts that no rule looks at. Reported, so that they do not pass for safe. */
-  unchecked: { offset: number; what: string }[];
+  /** With a table, only when that table is not new: it changes what running code sees or may do there. */
+  unchecked: { offset: number; what: string; table?: string }[];
   /** Commands that the server refuses inside a transaction block. */
   noTransaction: { offset: number; what: string; insideBlock: boolean }[];
 }

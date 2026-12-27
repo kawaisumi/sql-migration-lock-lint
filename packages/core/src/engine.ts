@@ -179,6 +179,8 @@ export function lint(source: string, options: LintOptions): LintResult {
   let inTransaction = assumedTransaction;
   let heldLocks: HeldLock[] = [];
   let untilCommit: string[] = [];
+  /** The BEGIN that nothing has ended yet. */
+  let openedBy: RawStatement | undefined;
   const savedModes = new Set<string>();
   let session: SessionState = { timeout: false, localTimeout: false, schema: undefined };
   let beforeTransaction = session;
@@ -224,7 +226,11 @@ export function lint(source: string, options: LintOptions): LintResult {
     // The value could end the string.
     if (open) stmt.unchecked.push({ offset: open.start, what: 'A string or quoted name with a ${placeholder} of unknown value' });
     if (cascades && stmt.facts.some((f) => f.fact === 'dml')) stmt.unchecked.push({ offset: stmt.offset, what: 'What a new foreign key with ON DELETE or ON UPDATE passes on' });
+    for (const op of stmt.ops) {
+      if (op.op === 'rename_index' && !history.isKnownIndex(op.from)) stmt.unchecked.push({ offset: op.offset, what: 'ALTER INDEX ... RENAME, which also renames a table of that name,' });
+    }
     for (const u of stmt.unchecked) {
+      if (u.table !== undefined && newTables.get(history.resolve(u.table)) === 'new') continue;
       report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end, raw);
     }
     const reported = new Set<number>();
@@ -341,12 +347,14 @@ export function lint(source: string, options: LintOptions): LintResult {
       if (s.effect === 'begin') {
         if (!inTransaction) beforeTransaction = session;
         inTransaction = true;
+        openedBy = raw;
         assumedTransaction = false;
         if (maybeTransaction) heldLocks = [];
         maybeTransaction = false;
       } else if (s.effect === 'end') {
         dropCommitted();
         inTransaction = false;
+        openedBy = undefined;
         assumedTransaction = false;
         maybeTransaction = false;
         heldLocks = [];
@@ -380,6 +388,8 @@ export function lint(source: string, options: LintOptions): LintResult {
       else session = { ...session, timeout: s.enabled, localTimeout: s.enabled && session.localTimeout };
     }
   }
+
+  if (openedBy) report(UNCHECKED_STATEMENT, 'info', uncheckedFinding('A transaction that is still open at the end of the file', openedBy.start), openedBy.end, openedBy);
 
   diagnostics.sort((a, b) => a.line - b.line || a.column - b.column || a.ruleId.localeCompare(b.ruleId));
   return { dialect, version: versionText, statements: statements.length, verdict: verdictOf(diagnostics, accepted, uncertain), diagnostics, ignored };
@@ -435,7 +445,7 @@ function uncheckedFinding(what: string, offset: number): Finding {
   return {
     offset,
     message: `${what} is not covered by any rule.`,
-    reason: 'The syntax is valid, but this linter knows nothing about its locks. Nothing found here does not mean that it is safe.',
+    reason: 'The syntax is valid, but this linter knows nothing about its locks and effects. Nothing found here does not mean that it is safe.',
     lockImpact: { ...UNKNOWN_IMPACT, summary: 'Not checked, so the lock impact is unknown.' },
     safeRewriteGuide: {
       summary: 'Review the locks and the duration of this statement by hand. There is nothing to rewrite.',

@@ -29,6 +29,8 @@ export class SchemaHistory {
   private readonly notNullChecks = new Map<string, string>();
   private readonly provenNotNull = new Map<string, string>();
   private readonly expressionIndexes = new Set<string>();
+  /** Indexes that this run created. ALTER INDEX also accepts the name of a table. */
+  private readonly indexNames = new Set<string>();
   private readonly domains = new Map<string, boolean>();
 
   private dialect: Dialect = 'mysql';
@@ -93,6 +95,10 @@ export class SchemaHistory {
     return this.expressionIndexes.has(`${fn}(${column})`.toLowerCase());
   }
 
+  isKnownIndex(name: string): boolean {
+    return this.indexNames.has(this.resolve(name));
+  }
+
   isConstrainedDomain(name: string): boolean {
     return this.domains.get(this.resolve(name)) ?? false;
   }
@@ -111,10 +117,13 @@ export class SchemaHistory {
   clear(): void {
     for (const map of [this.tables, this.notNullChecks, this.provenNotNull, this.domains]) map.clear();
     this.expressionIndexes.clear();
+    this.indexNames.clear();
     this.temporary.clear();
   }
 
   apply(op: DdlOp): void {
+    // Their indexes go or move along, and the name can reach another table.
+    if (op.op === 'drop_table' || op.op === 'rename_table' || op.op === 'drop_data') this.indexNames.clear();
     switch (op.op) {
       case 'create_table': {
         if (op.temporary && !op.table.includes('.')) this.temporary.add(op.table);
@@ -217,10 +226,15 @@ export class SchemaHistory {
         break;
       }
       case 'create_index':
+        if (op.name !== undefined && !op.ifNotExists) this.indexNames.add(this.indexKey(op.table, op.name));
         for (const e of op.expressions) this.expressionIndexes.add(e.toLowerCase());
         if (op.index) this.table(op.table)?.indexes.push({ ...op.index, columns: [...op.index.columns] });
         break;
+      case 'rename_index':
+        if (this.indexNames.delete(this.resolve(op.from))) this.indexNames.add(this.resolve(op.to));
+        break;
       case 'drop_index':
+        for (const n of op.names) this.indexNames.delete(this.resolve(n));
         for (const info of this.tables.values()) {
           info.indexes = info.indexes.filter((i) => i.name === undefined || !op.names.some((n) => n.split('.').at(-1) === i.name));
         }
@@ -250,6 +264,13 @@ export class SchemaHistory {
     if (type) info?.columns?.set(this.key(to), type);
     for (const index of info?.indexes ?? []) index.columns = index.columns.map((c) => (c === from ? this.key(to) : c));
     this.dropProofs(this.resolve(table), column);
+  }
+
+  /** An index is always in the schema of its table. */
+  private indexKey(table: string, name: string): string {
+    const key = this.resolve(table);
+    const dot = key.indexOf('.');
+    return dot === -1 ? name : `${key.slice(0, dot)}.${name}`;
   }
 
   private forget(key: string): void {

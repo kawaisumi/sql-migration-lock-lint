@@ -22,7 +22,7 @@ const STATEMENT_VERBS = new Set(
 
 /** Statements without a rule that take no lock worth reporting, or that only concern rows. */
 const HARMLESS =
-  /^(?:ALTER (?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|EVENT|FUNCTION|PROCEDURE)|ANALYZE|BEGIN|COMMIT|DEALLOCATE|DELETE|DESC|DESCRIBE|DO|DROP (?:VIEW|USER|ROLE|EVENT|FUNCTION|PROCEDURE|TRIGGER|TEMPORARY)|EXPLAIN|GRANT|INSERT|LOAD|RENAME|REPLACE|REVOKE|ROLLBACK|SAVEPOINT|SELECT|SET|SHOW|START TRANSACTION|TABLE|UNLOCK|UPDATE|USE|VALUES|WITH|\()(?: |$)/;
+  /^(?:ALTER (?:VIEW|ALGORITHM|DEFINER|SQL)|ANALYZE|BEGIN|COMMIT|DEALLOCATE|DELETE|DESC|DESCRIBE|DO|DROP (?:VIEW|EVENT|FUNCTION|PROCEDURE|TEMPORARY)|EXPLAIN|GRANT|INSERT|LOAD|RENAME|REPLACE|ROLLBACK|SAVEPOINT|SELECT|SET|SHOW|START TRANSACTION|TABLE|UNLOCK|UPDATE|USE|VALUES|WITH|\()(?: |$)/;
 
 export function parseMysql(raw: RawStatement, sql: string): Statement {
   const stmt: Statement = {
@@ -102,6 +102,9 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   if (words.slice(0, 3).includes('TEMPORARY')) for (const op of stmt.ops) if (op.op === 'create_table' || op.op === 'drop_table') op.temporary = true;
   collectFacts(ast, raw, stmt.facts);
   if (words[0] !== 'CALL') collectCalls(ast, stmt);
+  if (raw.tokens.some((t, i) => /^(OUTFILE|DUMPFILE)$/.test(t.text) && t.type === 'word' && raw.tokens[i - 1]?.text === 'INTO')) {
+    stmt.unchecked.push({ offset: raw.start, what: 'The file on the server that SELECT writes' });
+  }
   const opening = raw.tokens[0]?.text === '(' ? '(' : words.join(' ').trim();
   const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|FUNCTION|PROCEDURE)/;
   if (stmt.ops.length === 0 && !HARMLESS.test(`${opening} `) && !created.test(opening)) {
@@ -121,18 +124,18 @@ function assertSingleStatement({ tokens }: RawStatement): void {
 }
 
 const QUOTING =
-  'This statement can change how quotes and backslashes are read, so the statements after it may be split in the wrong place. Use a constant sql_mode without NO_BACKSLASH_ESCAPES and ANSI, and utf8mb4, or check the rest of the file by hand.';
+  'This statement can change how quotes, backslashes and operators are read, so the statements after it may be split in the wrong place or mean something else. Use a constant sql_mode without NO_BACKSLASH_ESCAPES, ANSI, PIPES_AS_CONCAT and HIGH_NOT_PRECEDENCE, and utf8mb4, or check the rest of the file by hand.';
 
 /** Settings that change neither the meaning of later SQL nor its locks, and those that are handled on their own. */
 const HARMLESS_SETTINGS =
   /^(SQL_MODE|FOREIGN_KEY_CHECKS|UNIQUE_CHECKS|CHARACTER_SET_\w+|COLLATION_CONNECTION|TIME_ZONE|AUTOCOMMIT|LOCK_WAIT_TIMEOUT|INNODB_LOCK_WAIT_TIMEOUT|WAIT_TIMEOUT|INTERACTIVE_TIMEOUT|NET_(READ|WRITE)_TIMEOUT|MAX_EXECUTION_TIME|SQL_NOTES|SQL_WARNINGS|SQL_SAFE_UPDATES|SQL_QUOTE_SHOW_CREATE|GROUP_CONCAT_MAX_LEN|TMP_TABLE_SIZE|MAX_HEAP_TABLE_SIZE|SORT_BUFFER_SIZE|TRANSACTION_ISOLATION|TX_ISOLATION|DEFAULT_STORAGE_ENGINE|INNODB_STRICT_MODE|EXPLICIT_DEFAULTS_FOR_TIMESTAMP|CTE_MAX_RECURSION_DEPTH|INNODB_DDL_THREADS|INNODB_DDL_BUFFER_SIZE|INNODB_PARALLEL_READ_THREADS|INFORMATION_SCHEMA_STATS_EXPIRY)$/;
 
-/** Every mode that leaves quotes and backslashes alone. */
+/** Every mode that leaves quotes, backslashes, NOT and || alone. */
 const HARMLESS_MODES = new Set(
   (
-    'ALLOW_INVALID_DATES ERROR_FOR_DIVISION_BY_ZERO HIGH_NOT_PRECEDENCE IGNORE_SPACE NO_AUTO_CREATE_USER NO_AUTO_VALUE_ON_ZERO ' +
+    'ALLOW_INVALID_DATES ERROR_FOR_DIVISION_BY_ZERO IGNORE_SPACE NO_AUTO_CREATE_USER NO_AUTO_VALUE_ON_ZERO ' +
     'NO_DIR_IN_CREATE NO_ENGINE_SUBSTITUTION NO_UNSIGNED_SUBTRACTION NO_ZERO_DATE NO_ZERO_IN_DATE ONLY_FULL_GROUP_BY ' +
-    'PAD_CHAR_TO_FULL_LENGTH PIPES_AS_CONCAT REAL_AS_FLOAT STRICT_ALL_TABLES STRICT_TRANS_TABLES TIME_TRUNCATE_FRACTIONAL TRADITIONAL'
+    'PAD_CHAR_TO_FULL_LENGTH REAL_AS_FLOAT STRICT_ALL_TABLES STRICT_TRANS_TABLES TIME_TRUNCATE_FRACTIONAL TRADITIONAL'
   ).split(' '),
 );
 /** Left out are those in which the second byte of a character can be a backslash: big5, cp932, gb18030, gbk and sjis. */
@@ -170,7 +173,7 @@ function collectQuoting(raw: RawStatement, stmt: Statement): void {
       const name = plain(target.at(-1));
       const isUserVariable = target.length === 2 && target[0]!.text === '@';
       if (target.some((t, i) => i < target.length - 1 && /^(GLOBAL|PERSIST|PERSIST_ONLY)$/.test(plain(t)))) {
-        if (name !== 'SQL_MODE') stmt.unchecked.push({ offset: raw.start, what: 'A setting for the whole server' });
+        stmt.unchecked.push({ offset: raw.start, what: 'A setting for the whole server' });
       } else if (!isUserVariable && !HARMLESS_SETTINGS.test(name)) stmt.unchecked.push({ offset: raw.start, what: 'This setting' });
       if (target.length === 2 && target[0]!.text === '@') {
         // SET @OLD_SQL_MODE = @@SQL_MODE

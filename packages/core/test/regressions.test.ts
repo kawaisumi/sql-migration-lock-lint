@@ -487,7 +487,8 @@ describe('third attack test', () => {
   it('ordinary blocks and defaults stay safe', () => {
     expect(verdict(block('x := lower(y) || 1; IF x IS NULL THEN RAISE NOTICE \'%\', x; END IF; a[1] := 2; FOR i IN 1..3 LOOP NULL; END LOOP;', 'x text; y text := \'a\'; a int[];'))).toBe('safe');
     expect(verdict('CREATE TABLE k (id uuid DEFAULT gen_random_uuid(), at timestamptz DEFAULT now());')).toBe('safe');
-    expect(verdict('ALTER ROLE app SET statement_timeout = 5000;')).toBe('safe');
+    // This limits the running application too, so it was wrong to call it safe.
+    expect(verdict('ALTER ROLE app SET statement_timeout = 5000;')).toBe('unchecked');
   });
 
   it.each([
@@ -539,12 +540,13 @@ describe('safe needs a construct that is known', () => {
 
   it('the list of harmless PostgreSQL statements only grows on purpose', () => {
     // Before you change this copy: can the statement run code, change what a later name or string means, or hold a lock?
+    // An entry covers every form of the statement. Say no if only some of them are harmless, or handle the others in collectDdl.
     expect([...HARMLESS].sort().join(' ')).toBe(
-      'AlterDatabaseSetStmt AlterDefaultPrivilegesStmt AlterEnumStmt AlterFunctionStmt AlterOwnerStmt AlterRoleSetStmt AlterRoleStmt AlterSeqStmt ' +
-        'AlterStatsStmt CheckPointStmt ClosePortalStmt CommentStmt CompositeTypeStmt ConstraintsSetStmt CopyStmt CreateDomainStmt CreateEnumStmt ' +
-        'CreateFunctionStmt CreateRoleStmt CreateSchemaStmt CreateSeqStmt CreateStatsStmt DeallocateStmt DeclareCursorStmt DeleteStmt DiscardStmt ' +
-        'DoStmt DropRoleStmt ExplainStmt FetchStmt GrantRoleStmt GrantStmt InsertStmt ListenStmt NotifyStmt PrepareStmt SelectStmt ' +
-        'TransactionStmt UnlistenStmt UpdateStmt VariableSetStmt VariableShowStmt ViewStmt',
+      'AlterDefaultPrivilegesStmt AlterEnumStmt AlterSeqStmt AlterStatsStmt CheckPointStmt ClosePortalStmt CommentStmt CompositeTypeStmt ' +
+        'ConstraintsSetStmt CopyStmt CreateDomainStmt CreateEnumStmt CreateFunctionStmt CreateRoleStmt CreateSchemaStmt CreateSeqStmt ' +
+        'CreateStatsStmt DeallocateStmt DeclareCursorStmt DeleteStmt DiscardStmt DoStmt ExplainStmt FetchStmt GrantRoleStmt GrantStmt ' +
+        'InsertStmt ListenStmt NotifyStmt PrepareStmt SelectStmt TransactionStmt UnlistenStmt UpdateStmt VariableSetStmt ' +
+        'VariableShowStmt ViewStmt',
     );
   });
 
@@ -608,4 +610,71 @@ describe('safe needs a construct that is known', () => {
     }
     expect(verdict(`${fk('')} DELETE FROM n WHERE id < 99;`)).toBe('safe');
   });
+
+  // Fifth attack test: a reviewed statement can have forms that nobody looked at.
+  const timeout = "SET lock_timeout = '5s'; ";
+  it.each([
+    'ALTER TYPE c DROP ATTRIBUTE y;',
+    'ALTER TYPE c DROP ATTRIBUTE y CASCADE;',
+    'ALTER TYPE c ALTER ATTRIBUTE y TYPE bigint CASCADE;',
+    'ALTER TYPE c ADD ATTRIBUTE y int CASCADE;',
+    'ALTER VIEW v SET (security_invoker = true);',
+    'ALTER FOREIGN TABLE f DROP COLUMN a;',
+    'ALTER SEQUENCE s OWNER TO x;',
+    'ALTER INDEX users RENAME TO gone;',
+    'ALTER INDEX IF EXISTS users RENAME TO gone;',
+    'CREATE TABLE n (a int); CREATE INDEX IF NOT EXISTS users ON n (a); ALTER INDEX users RENAME TO gone;',
+    'CREATE INDEX CONCURRENTLY users ON app.n (a); ALTER INDEX users RENAME TO gone;',
+    'CREATE TABLE n (a int); CREATE INDEX users ON n (a); ALTER INDEX users RENAME TO x; ALTER INDEX users RENAME TO gone;',
+    "BEGIN; ALTER TABLE users ADD COLUMN z int; PREPARE TRANSACTION 'x';",
+    "COMMIT PREPARED 'x';",
+    'BEGIN; UPDATE users SET a = 1 WHERE id = 1;',
+    "COPY (SELECT 1) TO '/some/file';",
+    'EXPLAIN ANALYZE EXECUTE p;',
+    'REVOKE SELECT ON users FROM app;',
+    'REVOKE a FROM b;',
+    'ALTER ROLE app NOLOGIN;',
+    'DROP ROLE app;',
+    'ALTER FUNCTION f() SECURITY DEFINER;',
+    'ALTER SCHEMA s OWNER TO x;',
+    'ALTER PUBLICATION p RENAME TO q;',
+    'DROP PUBLICATION p;',
+    'CREATE RULE r AS ON DELETE TO users DO INSTEAD NOTHING;',
+    'DROP POLICY p ON users;',
+    'DROP TRIGGER t ON users;',
+    'ALTER POLICY p ON users USING (false);',
+    'CREATE POLICY p ON users AS RESTRICTIVE USING (false);',
+    'ALTER TABLE users DROP CONSTRAINT k CASCADE;',
+    'ALTER SEQUENCE s RESTART;',
+    'CREATE TABLE k (a int); ALTER SEQUENCE users_id_seq OWNED BY k.a; DROP TABLE k;',
+    "SELECT setval('s', 1);",
+    "SET datestyle = 'dmy';",
+    ...[
+      'ENABLE ROW LEVEL SECURITY', 'DISABLE ROW LEVEL SECURITY', 'FORCE ROW LEVEL SECURITY', 'NO FORCE ROW LEVEL SECURITY', 'OWNER TO x',
+      'DISABLE TRIGGER ALL', 'DISABLE TRIGGER t', 'ENABLE ALWAYS TRIGGER t', 'ENABLE REPLICA RULE r', 'DISABLE RULE r', 'INHERIT p', 'NO INHERIT p',
+      'DETACH PARTITION p', 'REPLICA IDENTITY NOTHING', 'ALTER CONSTRAINT c NOT ENFORCED', 'ALTER a RESTART WITH 1', 'ALTER a DROP IDENTITY', 'ALTER a DROP EXPRESSION',
+    ].map((action) => `ALTER TABLE users ${action};`),
+  ])('a form of a known statement that has another effect: %s', (sql) => expect(verdict(timeout + sql)).toBe('unchecked'));
+
+  it('the same forms are safe where they cannot hurt', () => {
+    for (const sql of [
+      'CREATE TABLE k (a int); ALTER TABLE k ENABLE ROW LEVEL SECURITY; ALTER TABLE k OWNER TO app; REVOKE ALL ON k FROM app; CREATE POLICY p ON k USING (true);',
+      'CREATE SEQUENCE s; CREATE TABLE k (id int); ALTER SEQUENCE s OWNED BY k.id; CREATE INDEX i ON k (id);',
+      'CREATE INDEX CONCURRENTLY i ON users (a); ALTER INDEX i RENAME TO j; ALTER INDEX j RENAME TO l;',
+      'CREATE INDEX CONCURRENTLY i ON app.users (a); ALTER INDEX app.i RENAME TO j;',
+      "BEGIN; SAVEPOINT a; UPDATE users SET a = 1 WHERE id = 1; RELEASE a; COMMIT; COPY users TO STDOUT; EXPLAIN SELECT 1; GRANT SELECT ON users TO app;",
+      'ALTER TYPE c ADD ATTRIBUTE y int; ALTER INDEX p ATTACH PARTITION q; ALTER INDEX p SET (fillfactor = 90); ALTER SEQUENCE s INCREMENT 50;',
+    ]) expect(all(timeout + sql, pg).map((d) => d.message), sql).toEqual([]);
+  });
+
+  it('CASCADE on something new takes along what was attached to it', () => {
+    expect(rules('CREATE TABLE k (a int); DROP TABLE k CASCADE;')).toEqual(['sql/data-loss']);
+    expect(rules('CREATE TABLE k (a int); ALTER TABLE k DROP COLUMN a CASCADE;')).toEqual(['sql/data-loss']);
+    expect(rules('CREATE TABLE k (a int); DROP TABLE k;')).toEqual([]);
+  });
+
+  it.each(["SELECT 1 INTO OUTFILE '/x';", 'DROP TRIGGER t;', 'REVOKE SELECT ON t.* FROM u;', "SELECT * FROM t INTO DUMPFILE '/x';", "SET sql_mode = 'HIGH_NOT_PRECEDENCE';", "SET sql_mode = 'PIPES_AS_CONCAT';", "SET GLOBAL sql_mode = 'NO_ZERO_DATE';"])(
+    'MySQL, a form with another effect: %s',
+    (sql) => expect(verdict(sql, my)).not.toBe('safe'),
+  );
 });

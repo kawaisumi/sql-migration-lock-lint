@@ -33,7 +33,7 @@ function lossOf(op: DdlOp, ctx: RuleContext): Loss | undefined {
     case 'drop_table': {
       if (op.temporary) return undefined;
       const existing = op.tables.filter((t) => !ctx.isNewTable(t));
-      if (existing.length === 0) return undefined;
+      if (existing.length === 0) return op.cascade ? { message: `DROP TABLE ${op.tables.slice(0, 5).map(displayName).join(', ')} CASCADE also drops the views, sequences and foreign keys that depend on it.` } : undefined;
       const names = existing.slice(0, 5).map(displayName).join(', ');
       return { message: `DROP TABLE deletes ${names}${existing.length > 5 ? ` and ${existing.length - 5} more tables` : ''} and all rows.` };
     }
@@ -44,7 +44,9 @@ function lossOf(op: DdlOp, ctx: RuleContext): Loss | undefined {
       return { message: `TRUNCATE deletes all rows of ${existing.slice(0, 5).map(displayName).join(', ')}${op.cascade ? ' and of every table that refers to it' : ''}.` };
     }
     case 'drop_column':
-      if (ctx.isNewTable(op.table) || ctx.isNewColumn(op.table, op.column)) return undefined;
+      if (ctx.isNewTable(op.table) || ctx.isNewColumn(op.table, op.column)) {
+        return op.cascade ? { message: `DROP COLUMN ${displayName(op.table)}.${displayName(op.column)} CASCADE also drops the views, sequences and foreign keys that depend on it.`, column: true } : undefined;
+      }
       return { message: `DROP COLUMN deletes ${displayName(op.table)}.${displayName(op.column)} and its values.`, column: true };
     case 'drop_data':
       return { message: `${op.what} deletes ${op.name ? `${displayName(op.name)} and ` : ''}everything in it.` };

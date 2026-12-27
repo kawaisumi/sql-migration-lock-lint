@@ -170,17 +170,27 @@ const WEAKER_LOCKS: Record<string, PgLock> = {
  * Statements that need no rule. Each one was looked at: it runs no code of its
  * own, changes no meaning of later SQL, and takes no lock on an existing table
  * for longer than a moment. What is not listed is unchecked, so when in doubt
- * leave it out. regressions.test.ts holds a copy of this list.
+ * leave it out. An entry stands for all of its forms: those that differ are
+ * handled in collectDdl. regressions.test.ts holds a copy of this list.
  */
 export const HARMLESS = new Set(
   (
     'SelectStmt InsertStmt UpdateStmt DeleteStmt CopyStmt ExplainStmt TransactionStmt VariableSetStmt VariableShowStmt GrantStmt ' +
     'GrantRoleStmt CommentStmt CreateSeqStmt AlterSeqStmt CreateSchemaStmt CreateEnumStmt CompositeTypeStmt AlterEnumStmt ' +
-    'CreateDomainStmt CreateFunctionStmt AlterFunctionStmt CreateRoleStmt AlterRoleStmt AlterRoleSetStmt AlterDatabaseSetStmt ' +
-    'DropRoleStmt CreateStatsStmt AlterStatsStmt ViewStmt NotifyStmt ListenStmt UnlistenStmt DiscardStmt DeallocateStmt PrepareStmt ' +
-    'AlterDefaultPrivilegesStmt CheckPointStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt DoStmt'
+    'CreateDomainStmt CreateFunctionStmt CreateRoleStmt ' +
+    'CreateStatsStmt AlterStatsStmt ViewStmt NotifyStmt ListenStmt UnlistenStmt DiscardStmt DeallocateStmt PrepareStmt ' +
+    'AlterDefaultPrivilegesStmt CheckPointStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt DoStmt'
   ).split(' '),
 );
+
+/** ALTER of something other than a table: "object subcommand". */
+const HARMLESS_ALTER = new Set([
+  'INDEX SetRelOptions', 'INDEX ResetRelOptions', 'INDEX SetStatistics', 'INDEX AttachPartition', 'VIEW ColumnDefault', 'TYPE AddColumn',
+]);
+
+/** ALTER TABLE subcommands that change which rows running code sees, or what it may write. Harmless on a new table only. */
+const CHANGES_BEHAVIOR =
+  /^AT_(((No)?Force|Enable|Disable)RowSecurity|ChangeOwner|(Enable|Disable)(Always|Replica)?(Trig|Rule)(All|User)?|AddInherit|DropInherit|DetachPartition(Finalize)?|ReplicaIdentity|AlterConstraint|(Add|Set|Drop)Identity|DropExpression)$/;
 
 /** Extensions that come with the server or are widely used, and only add functions and types. */
 const KNOWN_EXTENSIONS = new Set(
@@ -194,9 +204,13 @@ const OPERATORS = new Set(
 
 /** Settings that change neither the meaning of later SQL nor its locks. Those with an effect are handled in collectSetting. */
 const HARMLESS_SETTINGS =
-  /^(statement_timeout|transaction_timeout|idle_in_transaction_session_timeout|idle_session_timeout|deadlock_timeout|client_min_messages|timezone|datestyle|intervalstyle|work_mem|maintenance_work_mem|max_parallel_\w+|check_function_bodies|row_security|xmloption|default_tablespace|default_table_access_method|default_with_oids|application_name|bytea_output|extra_float_digits|synchronous_commit|escape_string_warning|jit|enable_\w+|random_page_cost|effective_\w+|log_\w+|transaction|session characteristics|transaction_isolation|transaction_read_only|default_transaction_isolation|constraints)$/;
+  /^(statement_timeout|transaction_timeout|idle_in_transaction_session_timeout|idle_session_timeout|deadlock_timeout|client_min_messages|timezone|work_mem|maintenance_work_mem|max_parallel_\w+|check_function_bodies|row_security|xmloption|default_tablespace|default_table_access_method|default_with_oids|application_name|bytea_output|extra_float_digits|synchronous_commit|escape_string_warning|jit|enable_\w+|random_page_cost|effective_\w+|log_\w+|transaction|session characteristics|transaction_isolation|transaction_read_only|default_transaction_isolation|constraints)$/;
 
 const NODE_NAMES: Record<string, string> = {
+  AlterFunctionStmt: 'ALTER FUNCTION',
+  AlterOwnerStmt: 'OWNER TO',
+  AlterRoleStmt: 'ALTER ROLE',
+  DropRoleStmt: 'DROP ROLE',
   AlterDomainStmt: 'ALTER DOMAIN',
   AlterTableMoveAllStmt: 'ALTER ... ALL IN TABLESPACE',
   CallStmt: 'CALL',
@@ -224,9 +238,11 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const cmds = (Array.isArray(alter.cmds) ? alter.cmds : []).flatMap((c) =>
       isNode(c) && isNode(c.AlterTableCmd) ? [c.AlterTableCmd] : [],
     );
-    // ALTER INDEX / SEQUENCE / VIEW share this node, and only tables have rules.
+    // ALTER INDEX, SEQUENCE, VIEW and TYPE share this node, and only tables have rules.
     if (alter.objtype !== 'OBJECT_TABLE') {
-      if (cmds.some((c) => /^AT_(SetTableSpace|SetAccessMethod)$/.test(String(c.subtype)))) uncheckedAs('SET TABLESPACE / ACCESS METHOD');
+      const type = String(alter.objtype).slice(7);
+      const harmless = (c: AstNode): boolean => HARMLESS_ALTER.has(`${type} ${String(c.subtype).slice(3)}`) && c.behavior !== 'DROP_CASCADE';
+      if (!cmds.every(harmless)) uncheckedAs(`This ALTER ${type.replaceAll('_', ' ')} action`);
       return;
     }
     const clauses = clauseTokens(ctx, cmds.length);
@@ -323,6 +339,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const name = typeof index.idxname === 'string' ? index.idxname : undefined;
     ops.push({
       op: 'create_index',
+      ...(index.if_not_exists || ctx.insideBlock ? { ifNotExists: true } : {}),
       table: relName(index.relation),
       concurrently: Boolean(index.concurrent),
       expressions,
@@ -344,11 +361,16 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       ops.push({ op: 'drop_index', names, concurrently: Boolean(drop.concurrent), offset });
       if (drop.concurrent) needsNoTransaction('DROP INDEX CONCURRENTLY');
     } else if (type === 'OBJECT_TABLE') {
-      ops.push({ op: 'drop_table', tables: names, offset });
+      ops.push({ op: 'drop_table', tables: names, offset, ...(drop.behavior === 'DROP_CASCADE' ? { cascade: true } : {}) });
       for (const table of names) locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'DROP TABLE' });
     } else if (type === 'OBJECT_TRIGGER' || type === 'OBJECT_POLICY' || type === 'OBJECT_RULE') {
       const what = `DROP ${type.slice(7)}`;
-      for (const l of lists) locks.push({ table: qualified((l as unknown[]).slice(0, -1)), lock: 'ACCESS EXCLUSIVE', what });
+      for (const l of lists) {
+        const table = qualified((l as unknown[]).slice(0, -1));
+        locks.push({ table, lock: 'ACCESS EXCLUSIVE', what });
+        // Without its last policy a table shows no rows.
+        unchecked.push({ offset, what, table });
+      }
     } else if (type === 'OBJECT_SCHEMA' && drop.behavior === 'DROP_CASCADE') {
       for (const name of names) ops.push({ op: 'drop_data', what: 'DROP SCHEMA ... CASCADE', name, offset });
     } else if (drop.behavior === 'DROP_CASCADE') {
@@ -356,7 +378,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')} ... CASCADE`);
     } else if (type === 'OBJECT_FOREIGN_TABLE' || type === 'OBJECT_MATVIEW') {
       uncheckedAs(`DROP ${type === 'OBJECT_MATVIEW' ? 'MATERIALIZED VIEW' : 'FOREIGN TABLE'}`);
-    } else if (!/^OBJECT_(SCHEMA|VIEW|SEQUENCE|TYPE|DOMAIN|FUNCTION|PROCEDURE|ROUTINE|AGGREGATE|EXTENSION|STATISTIC_EXT|COLLATION|PUBLICATION|EVENT_TRIGGER)$/.test(type)) {
+    } else if (!/^OBJECT_(SCHEMA|VIEW|SEQUENCE|TYPE|DOMAIN|FUNCTION|PROCEDURE|ROUTINE|AGGREGATE|EXTENSION|STATISTIC_EXT|COLLATION)$/.test(type)) {
       uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')}`);
     }
     return;
@@ -366,13 +388,16 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   if (isNode(rename)) {
     const kind = String(rename.renameType).slice(7);
     // Names that no query uses.
-    const internal = /^(INDEX|TABCONSTRAINT|DOMCONSTRAINT|TRIGGER|POLICY|RULE|EVENT_TRIGGER|PUBLICATION|SUBSCRIPTION|STATISTIC_EXT)$/.test(kind);
+    const internal = /^(INDEX|TABCONSTRAINT|DOMCONSTRAINT|TRIGGER|POLICY|RULE|EVENT_TRIGGER|STATISTIC_EXT)$/.test(kind);
     if (!internal && !/^(TABLE|COLUMN)$/.test(kind)) uncheckedAs(`Renaming this ${kind.toLowerCase().replaceAll('_', ' ')}`);
     else if (kind === 'COLUMN' && rename.relationType !== 'OBJECT_TABLE') uncheckedAs('Renaming this column');
     if (!isNode(rename.relation)) return;
     const table = relName(rename.relation);
     const to = namePart(String(rename.newname ?? ''));
-    if (rename.renameType === 'OBJECT_TABLE') {
+    if (rename.renameType === 'OBJECT_INDEX') {
+      const schema = table.includes('.') ? `${table.slice(0, table.indexOf('.'))}.` : '';
+      ops.push({ op: 'rename_index', from: table, to: schema + to, offset });
+    } else if (rename.renameType === 'OBJECT_TABLE') {
       const schema = table.includes('.') ? `${table.slice(0, table.indexOf('.'))}.` : '';
       ops.push({ op: 'rename_table', from: table, to: schema + to, offset });
       locks.push({ table, lock: 'ACCESS EXCLUSIVE', what: 'RENAME' });
@@ -427,7 +452,12 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   ] as const) {
     const n = root[node];
     if (!isNode(n)) continue;
-    locks.push({ table: relName(n.relation ?? n.table), lock, what });
+    const table = relName(n.relation ?? n.table);
+    locks.push({ table, lock, what });
+    // The action of a rule can write to any table.
+    if (node === 'RuleStmt') uncheckedAs(what);
+    // A permissive policy only lets more rows through.
+    else if (node === 'AlterPolicyStmt' || (node === 'CreatePolicyStmt' && !n.permissive)) unchecked.push({ offset, what, table });
     return;
   }
 
@@ -481,6 +511,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     if (copy.is_from && !copy.is_program && copy.filename === undefined) {
       ctx.stmt.unanalyzed.push({ offset, reason: 'After COPY ... FROM stdin the client sends the next lines as data. They cannot be told from SQL here. Move the data into its own file, or use INSERT.' });
     }
+    if (!copy.is_from && copy.filename !== undefined && !copy.is_program) uncheckedAs('The file on the server that COPY writes');
     if (copy.is_program) uncheckedAs('The program that COPY starts');
     return;
   }
@@ -495,6 +526,8 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       session.push({ effect: 'end', rollback: true });
       if (tx.chain) session.push({ effect: 'begin' });
     } else if (tx.kind === 'TRANS_STMT_ROLLBACK_TO') session.push({ effect: 'rollback_to' });
+    // The locks of a prepared transaction stay until someone ends it.
+    if (!/^TRANS_STMT_(BEGIN|START|COMMIT|ROLLBACK|ROLLBACK_TO|SAVEPOINT|RELEASE)$/.test(String(tx.kind))) uncheckedAs('A prepared transaction');
     return;
   }
 
@@ -520,7 +553,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const setting = isNode(later.setstmt) ? later.setstmt : {};
     const name = String(setting.name ?? '').toLowerCase();
     if (Object.hasOwn(QUOTING_SETTINGS, name)) collectSetting(name, setting.kind === 'VAR_SET_VALUE' ? (constant((setting.args as unknown[])?.[0]) ?? null) : undefined, false, ctx);
-    else if (name !== 'lock_timeout' && !HARMLESS_SETTINGS.test(name)) uncheckedAs('A setting for later connections');
+    else uncheckedAs('A setting for later connections');
     return;
   }
 
@@ -529,6 +562,32 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   if (isNode(newSchema)) session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local: false, byRole: true });
   if (isNode(newSchema) && Array.isArray(newSchema.schemaElts) && newSchema.schemaElts.length > 0) {
     uncheckedAs('The statements inside CREATE SCHEMA');
+    return;
+  }
+  const explain = root.ExplainStmt;
+  if (isNode(explain)) {
+    // EXPLAIN ANALYZE runs it.
+    if (!/^(Select|Insert|Update|Delete)Stmt$/.test(Object.keys(isNode(explain.query) ? explain.query : {})[0] ?? '')) uncheckedAs('The statement inside EXPLAIN');
+    return;
+  }
+  const grant = root.GrantStmt ?? root.GrantRoleStmt;
+  if (isNode(grant)) {
+    if (grant.is_grant) return;
+    const tables = grant.targtype === 'ACL_TARGET_OBJECT' && grant.objtype === 'OBJECT_TABLE' && Array.isArray(grant.objects) ? grant.objects : [undefined];
+    for (const t of tables) unchecked.push({ offset, what: 'REVOKE', ...(isNode(t) && isNode(t.RangeVar) ? { table: relName(t.RangeVar) } : {}) });
+    return;
+  }
+  const newSequence = root.CreateSeqStmt;
+  if (isNode(newSequence)) {
+    // Tables and sequences share their names, so this is how a sequence is known to be new.
+    ops.push({ op: 'create_table', table: relName(newSequence.sequence), ifNotExists: Boolean(newSequence.if_not_exists) || ctx.insideBlock, offset });
+    return;
+  }
+  const sequence = root.AlterSeqStmt;
+  if (isNode(sequence)) {
+    const options = (Array.isArray(sequence.options) ? sequence.options : []).map((o) => (isNode(o) && isNode(o.DefElem) ? o.DefElem.defname : undefined));
+    // RESTART hands out old numbers again, and OWNED BY lets the sequence go with a table.
+    if (!options.every((o) => o === 'increment' || o === 'cache')) unchecked.push({ offset, what: 'This ALTER SEQUENCE action', table: relName(sequence.sequence) });
     return;
   }
   const alterDomain = root.AlterDomainStmt;
@@ -739,7 +798,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   if (subtype === 'AT_AddColumn' && isNode(def.ColumnDef)) {
     collectAddColumn(def.ColumnDef, table, ctx, clause, offset, Boolean(cmd.missing_ok) || ctx.insideBlock);
   } else if (subtype === 'AT_DropColumn') {
-    ops.push({ op: 'drop_column', table, column: name, offset });
+    ops.push({ op: 'drop_column', table, column: name, offset, ...(cmd.behavior === 'DROP_CASCADE' ? { cascade: true } : {}) });
   } else if (subtype === 'AT_AlterColumnType' && isNode(def.ColumnDef)) {
     ops.push({
       op: 'change_type',
@@ -781,6 +840,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
     ctx.stmt.long.push({ offset, what: 'VALIDATE CONSTRAINT' });
   } else if (subtype === 'AT_DropConstraint') {
     ops.push({ op: 'drop_constraint', table, name, offset });
+    if (cmd.behavior === 'DROP_CASCADE') unchecked.push({ offset, what: 'DROP CONSTRAINT ... CASCADE' });
   } else if (subtype === 'AT_DetachPartition' && isNode(def.PartitionCmd) && def.PartitionCmd.concurrent) {
     lock = 'SHARE UPDATE EXCLUSIVE';
     noTransaction.push({ offset, what: 'DETACH PARTITION CONCURRENTLY', insideBlock: ctx.insideBlock });
@@ -799,6 +859,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   } else if (!SUPPORTED_ALTER.has(subtype)) {
     unchecked.push({ offset, what: 'This ALTER TABLE action' });
   }
+  if (CHANGES_BEHAVIOR.test(subtype)) unchecked.push({ offset, what: 'This ALTER TABLE action', table });
   locks.push({ table, lock, what: 'ALTER TABLE' });
 }
 

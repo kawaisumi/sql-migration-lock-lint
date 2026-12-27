@@ -58,7 +58,7 @@ export const POSTGRES_FUNCTIONS = new Set(
     'random_normal range_agg range_intersect_agg range_merge rank regclass regexp_count regexp_instr regexp_like regexp_match ' +
     'regexp_matches regexp_replace regexp_split_to_array regexp_split_to_table regexp_substr regr_avgx regr_avgy regr_count ' +
     'regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy repeat replace reverse right round row_number row_security_active ' +
-    'row_to_json rpad rtrim scale session_user set_bit set_byte set_config set_masklen setseed setval setweight sha224 sha256 sha384 ' +
+    'row_to_json rpad rtrim scale session_user set_bit set_byte set_config set_masklen setseed setweight sha224 sha256 sha384 ' +
     'sha512 shobj_description sign similarity sin sind sinh slope split_part sqrt statement_timestamp stddev stddev_pop stddev_samp ' +
     'string_agg string_to_array string_to_table strip strpos substr substring sum system_user tan tand tanh text time timeofday ' +
     'timestamp timestamptz timetz timezone to_ascii to_bin to_char to_date to_hex to_json to_jsonb to_number to_oct to_regclass ' +

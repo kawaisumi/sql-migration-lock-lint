@@ -211,7 +211,9 @@ steps:
 - PostgreSQL syntax is parsed with the PostgreSQL 18 grammar, so syntax that is too new for your server is not reported.
 - One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. A CLI run may take up to 5 minutes. After that it is reported as not checked. A small file can need more than 100 MB of memory, because the parsers themselves are large.
 - What a function or trigger of your own does is not known, so calling one or creating a trigger is `unchecked`. Code that already sits in the database behind an existing trigger, view, operator, cast or an overloaded built-in name, or a function written as a column (`t.f`), cannot be seen in the SQL.
-- `safe` does not say how many rows a `WHERE` hits. A few conditions that are true for every row are reported, such as `1 = 1`, `id IS NOT NULL` or `id > 0`, but `id <> -1` is not. The same goes for `REPLACE` and `INSERT ... ON DUPLICATE KEY UPDATE`, which can overwrite rows.
+- `safe` does not say how many rows a `WHERE` hits. A few conditions that are true for every row are reported, such as `1 = 1`, `id IS NOT NULL` or `id > 0`, but `id <> -1` is not. The same goes for `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE` and `ON CONFLICT DO UPDATE`, which can overwrite rows, and for the time zone, which moves the limits of a comparison.
+- `CREATE OR REPLACE` of a view or function and `DROP VIEW` are `safe` for locks and data. Whether the application still gets the result that it expects is not checked.
+- A MySQL transaction that is still open at the end of a file is not reported. In PostgreSQL it is `unchecked`.
 - MariaDB, Aurora-specific DDL and other forks are not verified.
 
 ## Alternatives
