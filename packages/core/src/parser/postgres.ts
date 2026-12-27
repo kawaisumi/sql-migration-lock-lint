@@ -3,6 +3,7 @@ import { displayName, namePart } from '../sql-text.js';
 import type { ColumnType, IndexDef, PgLock, SourceRange, Statement } from '../types.js';
 import { SqlParseError } from './error.js';
 import { POSTGRES_FUNCTIONS } from './builtin-functions.js';
+import { UNKNOWN_SCHEMA } from '../history.js';
 import { splitTopLevel } from './cursor.js';
 import { blankNonTokens, lex, type RawStatement, type Token } from './lexer.js';
 import { FIXED_FUNCTIONS, VOLATILE_FUNCTIONS } from './postgres-functions.js';
@@ -165,22 +166,35 @@ const WEAKER_LOCKS: Record<string, PgLock> = {
   AT_DisableTrigUser: 'SHARE ROW EXCLUSIVE',
 };
 
-/** Statements that need no rule: they only concern rows, or take no lock on an existing table for longer than a moment. */
-const HARMLESS = new Set(
+/**
+ * Statements that need no rule. Each one was looked at: it runs no code of its
+ * own, changes no meaning of later SQL, and takes no lock on an existing table
+ * for longer than a moment. What is not listed is unchecked, so when in doubt
+ * leave it out. regressions.test.ts holds a copy of this list.
+ */
+export const HARMLESS = new Set(
   (
     'SelectStmt InsertStmt UpdateStmt DeleteStmt CopyStmt ExplainStmt TransactionStmt VariableSetStmt VariableShowStmt GrantStmt ' +
-    'GrantRoleStmt CommentStmt SecLabelStmt CreateSeqStmt AlterSeqStmt CreateSchemaStmt CreateEnumStmt CompositeTypeStmt AlterEnumStmt ' +
-    'CreateDomainStmt CreateFunctionStmt AlterFunctionStmt CreateExtensionStmt CreateRoleStmt AlterRoleStmt AlterRoleSetStmt ' +
+    'GrantRoleStmt CommentStmt CreateSeqStmt AlterSeqStmt CreateSchemaStmt CreateEnumStmt CompositeTypeStmt AlterEnumStmt ' +
+    'CreateDomainStmt CreateFunctionStmt AlterFunctionStmt CreateRoleStmt AlterRoleStmt AlterRoleSetStmt AlterDatabaseSetStmt ' +
     'DropRoleStmt CreateStatsStmt AlterStatsStmt ViewStmt NotifyStmt ListenStmt UnlistenStmt DiscardStmt DeallocateStmt PrepareStmt ' +
-    'AlterDefaultPrivilegesStmt CreatePublicationStmt AlterPublicationStmt CreateSubscriptionStmt AlterSubscriptionStmt ' +
-    'DropSubscriptionStmt CreateFdwStmt AlterFdwStmt CreateForeignServerStmt AlterForeignServerStmt CreateUserMappingStmt ' +
-    'AlterUserMappingStmt DropUserMappingStmt CreateForeignTableStmt ImportForeignSchemaStmt DefineStmt ' +
-    'CreateConversionStmt CreateOpClassStmt CreateOpFamilyStmt AlterOpFamilyStmt AlterTSDictionaryStmt AlterTSConfigurationStmt ' +
-    'CreateTransformStmt CreateLanguageStmt CreateEventTrigStmt AlterEventTrigStmt CreatedbStmt AlterDatabaseStmt AlterDatabaseSetStmt ' +
-    'CheckPointStmt LoadStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt ' +
-    'CreateTableSpaceStmt AlterTableSpaceOptionsStmt DropTableSpaceStmt AlterTypeStmt AlterCollationStmt DoStmt'
+    'AlterDefaultPrivilegesStmt CheckPointStmt ConstraintsSetStmt DeclareCursorStmt FetchStmt ClosePortalStmt AlterOwnerStmt DoStmt'
   ).split(' '),
 );
+
+/** Extensions that come with the server or are widely used, and only add functions and types. */
+const KNOWN_EXTENSIONS = new Set(
+  'uuid-ossp pgcrypto citext hstore pg_trgm btree_gin btree_gist unaccent ltree intarray fuzzystrmatch pg_stat_statements tablefunc cube earthdistance postgis vector'.split(' '),
+);
+
+/** Operators of the server. Any other one calls a function that an extension or a user wrote. */
+const OPERATORS = new Set(
+  '+ - * / % ^ = <> != < > <= >= || ~ ~* !~ !~* ~~ ~~* !~~ !~~* && @> <@ ? ?| ?& -> ->> #> #>> #- @? @@ & | # << >> &< &> -|- ^@ |/ ||/ @ <<= >>='.split(' '),
+);
+
+/** Settings that change neither the meaning of later SQL nor its locks. Those with an effect are handled in collectSetting. */
+const HARMLESS_SETTINGS =
+  /^(statement_timeout|transaction_timeout|idle_in_transaction_session_timeout|idle_session_timeout|deadlock_timeout|client_min_messages|timezone|datestyle|intervalstyle|work_mem|maintenance_work_mem|max_parallel_\w+|check_function_bodies|row_security|xmloption|default_tablespace|default_table_access_method|default_with_oids|application_name|bytea_output|extra_float_digits|synchronous_commit|escape_string_warning|jit|enable_\w+|random_page_cost|effective_\w+|log_\w+|transaction|session characteristics|transaction_isolation|transaction_read_only|default_transaction_isolation|constraints)$/;
 
 const NODE_NAMES: Record<string, string> = {
   AlterDomainStmt: 'ALTER DOMAIN',
@@ -234,7 +248,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
         const name = `${table.split('.').at(-1)}${primary ? '_pkey' : `_${cols.join('_')}_key`}`;
         indexes.push({
           kind: primary ? 'primary' : 'unique',
-          columns: cols.map((x) => x.toLowerCase()),
+          columns: cols,
           name: typeof c.conname === 'string' ? c.conname : name,
         });
       }
@@ -252,7 +266,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       if (parts.some((c) => c.contype === 'CONSTR_NOTNULL' || c.contype === 'CONSTR_PRIMARY')) type.notNull = true;
       if (parts.some((c) => c.contype === 'CONSTR_DEFAULT')) type.hasDefault = true;
       if (/^(big|small)?serial$/.test(type.base) || parts.some((c) => c.contype === 'CONSTR_IDENTITY')) type.autoIncrement = true;
-      columns.set(column.toLowerCase(), type);
+      columns.set(column, type);
     }
     ops.push({
       op: 'create_table',
@@ -302,7 +316,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const columns: string[] = [];
     for (const p of Array.isArray(index.indexParams) ? index.indexParams : []) {
       const elem = isNode(p) && isNode(p.IndexElem) ? p.IndexElem : undefined;
-      if (typeof elem?.name === 'string') columns.push(elem.name.toLowerCase());
+      if (typeof elem?.name === 'string') columns.push(elem.name);
       const w = wrapper(elem?.expr);
       if (w) expressions.push(`${w.fn}(${w.column})`);
     }
@@ -342,6 +356,8 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
       uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')} ... CASCADE`);
     } else if (type === 'OBJECT_FOREIGN_TABLE' || type === 'OBJECT_MATVIEW') {
       uncheckedAs(`DROP ${type === 'OBJECT_MATVIEW' ? 'MATERIALIZED VIEW' : 'FOREIGN TABLE'}`);
+    } else if (!/^OBJECT_(SCHEMA|VIEW|SEQUENCE|TYPE|DOMAIN|FUNCTION|PROCEDURE|ROUTINE|AGGREGATE|EXTENSION|STATISTIC_EXT|COLLATION|PUBLICATION|EVENT_TRIGGER)$/.test(type)) {
+      uncheckedAs(`DROP ${type.slice(7).replaceAll('_', ' ')}`);
     }
     return;
   }
@@ -462,6 +478,9 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
   const copy = root.CopyStmt;
   if (isNode(copy)) {
     ctx.stmt.long.push({ offset, what: 'COPY' });
+    if (copy.is_from && !copy.is_program && copy.filename === undefined) {
+      ctx.stmt.unanalyzed.push({ offset, reason: 'After COPY ... FROM stdin the client sends the next lines as data. They cannot be told from SQL here. Move the data into its own file, or use INSERT.' });
+    }
     if (copy.is_program) uncheckedAs('The program that COPY starts');
     return;
   }
@@ -501,15 +520,13 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const setting = isNode(later.setstmt) ? later.setstmt : {};
     const name = String(setting.name ?? '').toLowerCase();
     if (Object.hasOwn(QUOTING_SETTINGS, name)) collectSetting(name, setting.kind === 'VAR_SET_VALUE' ? (constant((setting.args as unknown[])?.[0]) ?? null) : undefined, false, ctx);
-    else if (!HARMLESS_SETTINGS.test(name)) uncheckedAs('A setting for later connections');
+    else if (name !== 'lock_timeout' && !HARMLESS_SETTINGS.test(name)) uncheckedAs('A setting for later connections');
     return;
   }
 
   const newSchema = root.CreateSchemaStmt;
   // "$user" comes first in the default search_path, so new tables may land in this schema.
-  if (isNode(newSchema) && isNode(newSchema.authrole) && (newSchema.schemaname === undefined || newSchema.schemaname === newSchema.authrole.rolename)) {
-    session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local: false });
-  }
+  if (isNode(newSchema)) session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local: false, byRole: true });
   if (isNode(newSchema) && Array.isArray(newSchema.schemaElts) && newSchema.schemaElts.length > 0) {
     uncheckedAs('The statements inside CREATE SCHEMA');
     return;
@@ -522,9 +539,20 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     return;
   }
   const define = root.DefineStmt;
-  if (isNode(define) && /^OBJECT_(OPERATOR|AGGREGATE)$/.test(String(define.kind))) return uncheckedAs(`CREATE ${String(define.kind).slice(7)}`);
+  if (isNode(define)) {
+    if (define.kind !== 'OBJECT_COLLATION') uncheckedAs(`CREATE ${String(define.kind).slice(7).replace(/^TS/, 'TEXT SEARCH ')}`);
+    return;
+  }
+  const extension = root.CreateExtensionStmt;
+  if (isNode(extension)) {
+    if (!KNOWN_EXTENSIONS.has(String(extension.extname))) uncheckedAs('The script of this extension');
+    return;
+  }
   const fn = root.CreateFunctionStmt;
   if (isNode(fn) && POSTGRES_FUNCTIONS.has(strings(fn.funcname).at(-1) ?? '')) return uncheckedAs('A function with the name of a built-in one');
+  if (isNode(fn) && fn.replace && isNode(fn.returnType) && /trigger$/.test(strings(fn.returnType.names).at(-1) ?? '')) {
+    return uncheckedAs('What existing triggers do with the new function');
+  }
   const node = Object.keys(root)[0] ?? '';
   if (!HARMLESS.has(node)) uncheckedAs(Object.hasOwn(NODE_NAMES, node) ? NODE_NAMES[node]! : 'This statement');
 }
@@ -542,6 +570,11 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
   walk(root, (n) => {
     const target = isNode(n.UpdateStmt) ? relName(n.UpdateStmt.relation) : '';
     if (/^(?:pg_catalog\.)?pg_settings$/.test(target)) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
+    const operator = isNode(n.A_Expr) && !/BETWEEN|NULLIF/.test(String(n.A_Expr.kind)) ? strings(n.A_Expr.name) : [];
+    if (operator.length > 0 && !(OPERATORS.has(operator.at(-1)!) && (operator.length === 1 || operator[0] === 'pg_catalog')) && !seen.has('operator')) {
+      seen.add('operator');
+      stmt.unchecked.push({ offset: ctx.base, what: 'An operator that is not part of the server' });
+    }
     const call = n.FuncCall;
     if (!isNode(call)) return;
     const names = strings(call.funcname);
@@ -566,9 +599,6 @@ const TRIGGER_FUNCTIONS = /^(suppress_redundant_updates_trigger|tsvector_update_
 
 const UNKNOWN_SETTING =
   'This statement changes a setting whose name cannot be seen. It can change how quotes are read, the schema or the timeouts, so check the rest of the file by hand.';
-
-/** Settings for later connections that change neither the meaning of SQL nor what waits for what. */
-const HARMLESS_SETTINGS = /^(statement_timeout|lock_timeout|idle_in_transaction_session_timeout|idle_session_timeout|work_mem|maintenance_work_mem|application_name|timezone|log_\w+|jit|random_page_cost|effective_\w+)$/;
 
 /** Settings that decide where a string ends, with the values that leave it alone. */
 const QUOTING_SETTINGS: Record<string, RegExp> = {
@@ -596,6 +626,11 @@ function collectSetting(name: string, value: string | null | undefined, local: b
       offset: ctx.base,
       reason: 'This setting changes how backslashes in string literals are read, so the statements after it may be split in the wrong place. Check the rest of the file by hand.',
     });
+  } else if (setting === 'role' || setting === 'session_authorization') {
+    // "$user" in the search_path now means another schema.
+    session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local, byRole: true });
+  } else if (value !== undefined && !Object.hasOwn(QUOTING_SETTINGS, setting) && !HARMLESS_SETTINGS.test(setting)) {
+    ctx.stmt.unchecked.push({ offset: ctx.base, what: 'This setting' });
   }
 }
 
@@ -662,9 +697,6 @@ const TIMEOUT_UNITS: Record<string, number> = { us: 0.001, ms: 1, s: 1000, min: 
 
 /** A queue that is this long already is an outage. */
 const MAX_TIMEOUT = 600_000;
-
-/** Matches no name that a file can contain. */
-const UNKNOWN_SCHEMA = '\0unknown';
 
 /** The server rounds to whole milliseconds, and 0 means no timeout. */
 function isUsefulTimeout(value: string | null | undefined): boolean {
@@ -739,7 +771,7 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
         usingIndex: typeof c.indexname === 'string',
         offset,
         ...(definition ? { definition } : {}),
-        ...(kind === 'foreign' ? { references: relName(c.pktable) } : {}),
+        ...(kind === 'foreign' ? { references: relName(c.pktable), cascades: [c.fk_del_action, c.fk_upd_action].some((a) => /^[cnd]$/.test(String(a))) } : {}),
         ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
         ...(provesNotNull !== undefined ? { provesNotNull } : {}),
       });
@@ -814,7 +846,7 @@ function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[]
       notValid: kind === 'foreign' && !defaultValue,
       offset,
       ...(definition ? { definition } : {}),
-      ...(kind === 'foreign' ? { references: relName(c.pktable) } : {}),
+      ...(kind === 'foreign' ? { references: relName(c.pktable), cascades: [c.fk_del_action, c.fk_upd_action].some((a) => /^[cnd]$/.test(String(a))) } : {}),
       ...(typeof c.conname === 'string' ? { name: c.conname } : {}),
     });
   }

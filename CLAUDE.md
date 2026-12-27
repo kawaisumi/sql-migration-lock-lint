@@ -18,6 +18,7 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 - Lock and rewrite behavior comes from a real server or the official manual, never from memory. Add the statement to `verify/`.
 - Anything that cannot be analyzed must produce `PARSE_ERROR`. Valid DDL that no rule looks at must produce `UNCHECKED_STATEMENT`, so that the verdict is not `safe`. An internal failure must never look like a clean file.
 - `safe` is a promise. An agent stops there. Whatever blocks writes, deletes data, was hidden by a comment or was not understood has another verdict: `acknowledged`, `unchecked` or `unsafe`. A new way to accept or hide a finding needs a test under "a blocking statement is never safe" in `regressions.test.ts`.
+- `safe` was wrong in four attack tests in a row, each time through a construct nobody had thought of. So statements, settings, functions, operators and extensions are lists of what was looked at (`HARMLESS`, `HARMLESS_SETTINGS`, `OPERATORS`, `builtin-functions.ts`), and the rest is `unchecked`. Extend a list only after answering for the new entry: can it run code, change what a later name or string means, or hold a lock? The group "safe needs a construct that is known" in `regressions.test.ts` runs with every `pnpm check`.
 - To decide that something is harmless, list what is known to be harmless and report the rest. Never list what is dangerous: every bypass so far was a spelling that such a list missed (sql_mode, search_path, spaces, functions).
 - Nothing from a string literal, comment or parser error message may reach a diagnostic. Identifiers go through `quoteName` or `displayName`.
 - `safeRewriteGuide.sql` is complete and runs as it is. Never put a stand-in for a value or a missing step in it: use `steps`, or `template` with `<placeholders>` that do not parse.
@@ -63,3 +64,6 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - Own code runs from any expression, not only from `SELECT`: defaults, `USING`, `CHECK`, triggers and every plpgsql node. Visit all of them, never a list of node types.
 - What a file adds with `IF NOT EXISTS` or in a `DO` block may be old. `INHERIT`, `ATTACH`, a rename or `CASCADE` can make a new name reach old data.
 - MySQL compares variable names without accents: `@ÖLD` is `@OLD`.
+- PostgreSQL column names are compared exactly: `"A"` is not `a`. Only MySQL ignores the case.
+- `"$user"` in the search_path means that `SET ROLE` and `CREATE SCHEMA` can move new tables to another schema.
+- Lines after `COPY ... FROM stdin` are data, not SQL.

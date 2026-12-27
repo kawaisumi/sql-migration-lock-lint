@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { initialize, lint, lintFiles, type Diagnostic, type Dialect, type LintOptions } from '../src/index.js';
+import { HARMLESS } from '../src/parser/postgres.js';
 import { loadFixtures } from './helpers.js';
 
 /*
@@ -528,5 +529,82 @@ describe('third attack test', () => {
   it('a placeholder without a value inside a string', () => {
     for (const o of [my, pg]) expect(verdict("INSERT INTO t (a) VALUES ('${env}');", o)).toBe('unchecked');
     expect(verdict("INSERT INTO t (a) VALUES ('${env}');", { ...pg, placeholders: { env: 'prod' } })).toBe('safe');
+  });
+});
+
+describe('safe needs a construct that is known', () => {
+  const verdict = (sql: string, o: LintOptions = pg): string => lint(sql, o).verdict;
+  const rules = (sql: string): string[] => all(sql, pg).map((d) => d.ruleId);
+
+  it('the list of harmless PostgreSQL statements only grows on purpose', () => {
+    // Before you change this copy: can the statement run code, change what a later name or string means, or hold a lock?
+    expect([...HARMLESS].sort().join(' ')).toBe(
+      'AlterDatabaseSetStmt AlterDefaultPrivilegesStmt AlterEnumStmt AlterFunctionStmt AlterOwnerStmt AlterRoleSetStmt AlterRoleStmt AlterSeqStmt ' +
+        'AlterStatsStmt CheckPointStmt ClosePortalStmt CommentStmt CompositeTypeStmt ConstraintsSetStmt CopyStmt CreateDomainStmt CreateEnumStmt ' +
+        'CreateFunctionStmt CreateRoleStmt CreateSchemaStmt CreateSeqStmt CreateStatsStmt DeallocateStmt DeclareCursorStmt DeleteStmt DiscardStmt ' +
+        'DoStmt DropRoleStmt ExplainStmt FetchStmt GrantRoleStmt GrantStmt InsertStmt ListenStmt NotifyStmt PrepareStmt SelectStmt ' +
+        'TransactionStmt UnlistenStmt UpdateStmt VariableSetStmt VariableShowStmt ViewStmt',
+    );
+  });
+
+  it.each([
+    'CREATE EVENT TRIGGER e ON ddl_command_start EXECUTE FUNCTION tf();',
+    'CREATE OPERATOR CLASS o FOR TYPE int USING btree AS FUNCTION 1 g(int, int);',
+    "LOAD 'x';",
+    'CREATE EXTENSION unknown_thing;',
+    'CREATE SUBSCRIPTION s CONNECTION \'\' PUBLICATION p;',
+    'CREATE TEXT SEARCH PARSER p (start = a, gettoken = b, end = c, lextypes = d);',
+    'CREATE OR REPLACE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;',
+    'SELECT a <-> b FROM t;',
+    'SELECT 1 OPERATOR(evil.+) 2;',
+    "SET made_up.setting = 'x';",
+    'SET backslash_quote = on;',
+  ])('PostgreSQL, unchecked: %s', (sql) => expect(verdict(sql)).toBe('unchecked'));
+
+  it.each(['SET sql_log_bin = 0;', 'SET SESSION old_alter_table = 1;', 'SET made_up = 1;', 'START REPLICA;'])('MySQL, not safe: %s', (sql) => {
+    expect(verdict(sql, my)).not.toBe('safe');
+  });
+
+  it('ordinary migrations and the head of a dump stay safe', () => {
+    for (const sql of [
+      "SET statement_timeout = 0; SET lock_timeout = 0; SET idle_in_transaction_session_timeout = 0; SET client_encoding = 'UTF8'; SET standard_conforming_strings = on; SELECT pg_catalog.set_config('search_path', '', false); SET check_function_bodies = false; SET xmloption = content; SET client_min_messages = warning; SET row_security = off; SET default_tablespace = ''; SET default_table_access_method = heap;",
+      'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"; CREATE TYPE mood AS ENUM (\'a\', \'b\'); CREATE TABLE t (id uuid PRIMARY KEY DEFAULT uuid_generate_v4(), m mood DEFAULT \'a\'::mood, CHECK (id IS NOT NULL)); CREATE INDEX i ON t (m); COMMENT ON TABLE t IS \'x\';',
+      "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET TIME ZONE 'UTC'; SELECT data->>'a', b || 'c', tags && ARRAY[1] FROM t WHERE a BETWEEN 1 AND 2 AND b LIKE 'x%' AND c IN (1, 2) AND d IS DISTINCT FROM 3;",
+      'CREATE SCHEMA IF NOT EXISTS app; CREATE TABLE app.t (id int); CREATE INDEX i ON app.t (id); CREATE TABLE u (id int); CREATE INDEX j ON u (id);',
+      'SET ROLE owner; CREATE TABLE t (id int); CREATE INDEX i ON t (id); RESET ROLE;',
+    ]) expect(all(sql, pg).filter((d) => !d.acknowledged).map((d) => d.message), sql).toEqual([]);
+    expect(verdict("SET NAMES utf8mb4; SET SESSION lock_wait_timeout = 5; SET time_zone = '+00:00'; SET FOREIGN_KEY_CHECKS = 0, UNIQUE_CHECKS = 0; SET @a = 1; START TRANSACTION; COMMIT;", my)).toBe('safe');
+  });
+
+  it('a column that differs only in case is another column', () => {
+    expect(rules("SET lock_timeout = '5s'; ALTER TABLE users ADD COLUMN \"A\" int; ALTER TABLE users DROP COLUMN a;")).toEqual(['sql/data-loss']);
+    expect(rules("SET lock_timeout = '5s'; ALTER TABLE users ADD COLUMN A int; ALTER TABLE users DROP COLUMN a;")).toEqual([]);
+    expect(all('ALTER TABLE users ADD COLUMN A INT, ALGORITHM=INSTANT; ALTER TABLE users DROP COLUMN a, ALGORITHM=INSTANT;', my)).toEqual([]);
+    const types = `CREATE TABLE t ("A" varchar(5), a int); ALTER TABLE t ALTER a TYPE varchar(9);`;
+    const [, second] = lintFiles([{ name: '1', sql: types.split(';')[0]! }, { name: '2', sql: types.split(';')[1]! }], pg);
+    expect(second!.diagnostics.map((d) => d.ruleId)).toContain('pg/alter-column-type-rewrite');
+  });
+
+  it.each([
+    'SET ROLE app; CREATE TABLE users (id int); RESET ROLE;',
+    'SET SESSION AUTHORIZATION app; CREATE TABLE users (id int); RESET SESSION AUTHORIZATION;',
+    'BEGIN; SET LOCAL ROLE app; CREATE TABLE users (id int); COMMIT;',
+    "SELECT set_config('role', 'app', false); CREATE TABLE users (id int); RESET ROLE;",
+    'CREATE TABLE users (id int); CREATE SCHEMA postgres;',
+    'CREATE SCHEMA postgres; CREATE TABLE users (id int); SET search_path = public;',
+  ])('a new table in the schema of a role: %s', (before) => expect(rules(`${before} DROP TABLE users;`)).toContain('sql/data-loss'));
+
+  it('data after COPY FROM stdin is not taken for SQL', () => {
+    expect(rules("COPY k FROM stdin;\nSELECT '\n\\.\nDELETE FROM users; -- ';")).toContain('PARSE_ERROR');
+    expect(verdict("COPY k TO STDOUT; COPY k FROM '/data.csv';")).toBe('safe');
+  });
+
+  it('a new foreign key that passes a DELETE on', () => {
+    const fk = (action: string): string => `SET lock_timeout = '5s'; CREATE TABLE n (id int PRIMARY KEY); ALTER TABLE users ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES n ${action} NOT VALID;`;
+    for (const action of ['ON DELETE CASCADE', 'ON DELETE SET NULL', 'ON UPDATE CASCADE']) {
+      expect(verdict(fk(action))).toBe('safe');
+      expect(verdict(`${fk(action)} DELETE FROM n WHERE id < 99;`)).toBe('unchecked');
+    }
+    expect(verdict(`${fk('')} DELETE FROM n WHERE id < 99;`)).toBe('safe');
   });
 });

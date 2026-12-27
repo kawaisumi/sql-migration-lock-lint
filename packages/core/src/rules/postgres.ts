@@ -449,7 +449,7 @@ function expandContract(op: Extract<DdlOp, { op: 'change_type' }>, ctx: RuleCont
   const indexes = ctx.history.indexesOn(op.table, op.column);
   const indexSql = indexes.map(
     (i) =>
-      `CREATE ${i.kind === 'unique' ? 'UNIQUE ' : ''}INDEX CONCURRENTLY ${q(`${(i.name ?? base).slice(0, 59)}_new`)} ON ${table} (${i.columns.map((c) => (c === op.column.toLowerCase() ? fresh : q(c))).join(', ')});`,
+      `CREATE ${i.kind === 'unique' ? 'UNIQUE ' : ''}INDEX CONCURRENTLY ${q(`${(i.name ?? base).slice(0, 59)}_new`)} ON ${table} (${i.columns.map((c) => (c === op.column ? fresh : q(c))).join(', ')});`,
   );
   return {
     summary: 'Sync the writes to a new column, backfill it, rebuild what the old one had, then swap the names in one transaction.',

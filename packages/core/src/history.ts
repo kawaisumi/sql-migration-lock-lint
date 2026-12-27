@@ -12,6 +12,9 @@ export interface TableInfo {
 
 const TEMP_SCHEMA = 'pg_temp';
 
+/** Matches no name that a file can contain. */
+export const UNKNOWN_SCHEMA = '\0unknown';
+
 /**
  * What earlier statements of the same run establish about the schema. Lets rules
  * decide precisely (for example varchar(50) to varchar(100)) instead of assuming
@@ -30,6 +33,7 @@ export class SchemaHistory {
 
   private dialect: Dialect = 'mysql';
   private schema: string | undefined;
+  private unknownSchemas = 0;
   private temporary = new Set<string>();
 
   /** A new file is a new session: the default schema is back, temporary tables are gone. */
@@ -40,7 +44,13 @@ export class SchemaHistory {
   }
 
   useSchema(name: string | undefined): void {
-    this.schema = name;
+    // Two unknown schemas are never taken for the same one.
+    this.schema = name === UNKNOWN_SCHEMA ? `${name}${++this.unknownSchemas}` : name;
+  }
+
+  /** MySQL ignores the case of column names. In PostgreSQL the parser has already folded what is not quoted. */
+  key(column: string): string {
+    return this.dialect === 'mysql' ? column.toLowerCase() : column;
   }
 
   resolve(name: string): string {
@@ -58,7 +68,7 @@ export class SchemaHistory {
 
   columnType(table: string, column: string): ColumnType | undefined {
     const info = this.table(table);
-    const type = info?.columns?.get(column.toLowerCase());
+    const type = info?.columns?.get(this.key(column));
     if (!type || type.charset || !info?.charset) return type;
     return { ...type, charset: info.charset };
   }
@@ -66,12 +76,12 @@ export class SchemaHistory {
   /** Undefined when the definition of the table was not seen. */
   isPrimaryKey(table: string, column: string): boolean | undefined {
     const info = this.table(table);
-    if (!info?.columns?.has(column.toLowerCase())) return undefined;
+    if (!info?.columns?.has(this.key(column))) return undefined;
     return this.indexesOn(table, column).some((i) => i.kind === 'primary');
   }
 
   indexesOn(table: string, column: string): IndexDef[] {
-    return this.table(table)?.indexes.filter((i) => i.columns.includes(column.toLowerCase())) ?? [];
+    return this.table(table)?.indexes.filter((i) => i.columns.includes(this.key(column))) ?? [];
   }
 
   isProvenNotNull(table: string, column: string): boolean {
@@ -142,12 +152,12 @@ export class SchemaHistory {
         break;
       }
       case 'add_column':
-        if (op.ifNotExists && this.table(op.table)?.columns?.has(op.column.toLowerCase())) break;
-        if (op.type) this.table(op.table)?.columns?.set(op.column.toLowerCase(), op.type);
+        if (op.ifNotExists && this.table(op.table)?.columns?.has(this.key(op.column))) break;
+        if (op.type) this.table(op.table)?.columns?.set(this.key(op.column), op.type);
         break;
       case 'drop_column': {
         const info = this.table(op.table);
-        const column = op.column.toLowerCase();
+        const column = this.key(op.column);
         info?.columns?.delete(column);
         for (const index of info?.indexes ?? []) index.columns = index.columns.filter((c) => c !== column);
         if (info) info.indexes = info.indexes.filter((i) => i.columns.length > 0 || i.functional);
@@ -159,14 +169,14 @@ export class SchemaHistory {
         break;
       case 'change_type': {
         const columns = this.table(op.table)?.columns;
-        const previous = columns?.get(op.column.toLowerCase());
+        const previous = columns?.get(this.key(op.column));
         // PostgreSQL changes the type only. MySQL restates the whole definition.
         const type =
           this.dialect === 'postgres' && previous
             ? { ...previous, base: op.type.base, args: op.type.args }
             : op.type;
         if (op.newName !== undefined) this.renameColumn(op.table, op.column, op.newName);
-        columns?.set((op.newName ?? op.column).toLowerCase(), type);
+        columns?.set(this.key(op.newName ?? op.column), type);
         break;
       }
       case 'convert_charset':
@@ -174,7 +184,7 @@ export class SchemaHistory {
         this.tables.delete(this.resolve(op.table));
         break;
       case 'set_not_null': {
-        const type = this.table(op.table)?.columns?.get(op.column.toLowerCase());
+        const type = this.table(op.table)?.columns?.get(this.key(op.column));
         if (type) type.notNull = true;
         break;
       }
@@ -185,7 +195,7 @@ export class SchemaHistory {
         }
         if (op.kind === 'primary' || op.kind === 'unique') {
           const info = this.table(op.table);
-          const columns = op.columns.map((c) => c.toLowerCase());
+          const columns = op.columns.map((c) => this.key(c));
           // USING INDEX names no columns, so the key can no longer be told.
           if (op.usingIndex && info) info.columns = undefined;
           else info?.indexes.push({ kind: op.kind, columns, ...(op.name ? { name: op.name } : {}) });
@@ -234,11 +244,11 @@ export class SchemaHistory {
 
   private renameColumn(table: string, column: string, to: string): void {
     const info = this.table(table);
-    const from = column.toLowerCase();
+    const from = this.key(column);
     const type = info?.columns?.get(from);
     info?.columns?.delete(from);
-    if (type) info?.columns?.set(to.toLowerCase(), type);
-    for (const index of info?.indexes ?? []) index.columns = index.columns.map((c) => (c === from ? to.toLowerCase() : c));
+    if (type) info?.columns?.set(this.key(to), type);
+    for (const index of info?.indexes ?? []) index.columns = index.columns.map((c) => (c === from ? this.key(to) : c));
     this.dropProofs(this.resolve(table), column);
   }
 

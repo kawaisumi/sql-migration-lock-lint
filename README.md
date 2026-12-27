@@ -31,7 +31,7 @@ Verdict: safe
 
 - **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36, 8.4.8, 8.4.9, 9.0, 9.1 and 9.7, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, also for tables with a `FULLTEXT` or functional index, compression, partitions or used up row versions, and executes the suggested SQL. CI repeats this every week.
 - **Deterministic.** No model, no network access, no database connection. The same input always gives the same result.
-- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers, or a call of a function that the server does not ship, is listed as unchecked. A statement that blocks writes or deletes data is never `safe`, even when a clause or a comment accepts it.
+- **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers, or a call of a function that the server does not ship, is listed as unchecked. `safe` is only given to constructs that the linter knows. DDL that blocks writes or drops data is never `safe`, even when a clause or a comment accepts it.
 - **Your data stays out of the reports.** String literals from your SQL never appear in any output.
 
 ## Install
@@ -210,8 +210,8 @@ steps:
 - MySQL `CREATE PROCEDURE` and compound triggers are reported as `PARSE_ERROR`.
 - PostgreSQL syntax is parsed with the PostgreSQL 18 grammar, so syntax that is too new for your server is not reported.
 - One file may take up to 60 seconds in the CLI and 10 seconds in the MCP server. A CLI run may take up to 5 minutes. After that it is reported as not checked. A small file can need more than 100 MB of memory, because the parsers themselves are large.
-- What a function or trigger of your own does is not known, so calling one or creating a trigger is `unchecked`. Code that already sits in the database behind an existing trigger, view, operator, cast or an overloaded built-in name cannot be seen in the SQL.
-- A `WHERE` counts as selective unless it is clearly true for every row, such as `id IS NOT NULL` or `id > 0`.
+- What a function or trigger of your own does is not known, so calling one or creating a trigger is `unchecked`. Code that already sits in the database behind an existing trigger, view, operator, cast or an overloaded built-in name, or a function written as a column (`t.f`), cannot be seen in the SQL.
+- `safe` does not say how many rows a `WHERE` hits. A few conditions that are true for every row are reported, such as `1 = 1`, `id IS NOT NULL` or `id > 0`, but `id <> -1` is not. The same goes for `REPLACE` and `INSERT ... ON DUPLICATE KEY UPDATE`, which can overwrite rows.
 - MariaDB, Aurora-specific DDL and other forks are not verified.
 
 ## Alternatives

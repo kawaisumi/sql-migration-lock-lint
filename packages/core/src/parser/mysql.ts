@@ -22,7 +22,7 @@ const STATEMENT_VERBS = new Set(
 
 /** Statements without a rule that take no lock worth reporting, or that only concern rows. */
 const HARMLESS =
-  /^(?:ALTER (?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|EVENT|FUNCTION|PROCEDURE)|ANALYZE|BEGIN|COMMIT|DEALLOCATE|DELETE|DESC|DESCRIBE|DO|DROP (?:VIEW|USER|ROLE|EVENT|FUNCTION|PROCEDURE|TRIGGER|TEMPORARY)|EXPLAIN|GRANT|INSERT|LOAD|RENAME|REPLACE|REVOKE|ROLLBACK|SAVEPOINT|SELECT|SET|SHOW|START|TABLE|UNLOCK|UPDATE|USE|VALUES|WITH|\()(?: |$)/;
+  /^(?:ALTER (?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|EVENT|FUNCTION|PROCEDURE)|ANALYZE|BEGIN|COMMIT|DEALLOCATE|DELETE|DESC|DESCRIBE|DO|DROP (?:VIEW|USER|ROLE|EVENT|FUNCTION|PROCEDURE|TRIGGER|TEMPORARY)|EXPLAIN|GRANT|INSERT|LOAD|RENAME|REPLACE|REVOKE|ROLLBACK|SAVEPOINT|SELECT|SET|SHOW|START TRANSACTION|TABLE|UNLOCK|UPDATE|USE|VALUES|WITH|\()(?: |$)/;
 
 export function parseMysql(raw: RawStatement, sql: string): Statement {
   const stmt: Statement = {
@@ -103,7 +103,7 @@ export function parseMysql(raw: RawStatement, sql: string): Statement {
   collectFacts(ast, raw, stmt.facts);
   if (words[0] !== 'CALL') collectCalls(ast, stmt);
   const opening = raw.tokens[0]?.text === '(' ? '(' : words.join(' ').trim();
-  const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|EVENT|FUNCTION|AGGREGATE|PROCEDURE|TRIGGER)/;
+  const created = /^CREATE (?:OR REPLACE )?(?:DATABASE|SCHEMA|VIEW|ALGORITHM|DEFINER|SQL|USER|ROLE|FUNCTION|PROCEDURE)/;
   if (stmt.ops.length === 0 && !HARMLESS.test(`${opening} `) && !created.test(opening)) {
     const what = words.slice(0, /^(CALL|EXECUTE|PREPARE|TRUNCATE)$/.test(words[0]!) ? 1 : 2).join(' ').trim();
     stmt.unchecked.push({ offset: raw.start, what });
@@ -122,6 +122,10 @@ function assertSingleStatement({ tokens }: RawStatement): void {
 
 const QUOTING =
   'This statement can change how quotes and backslashes are read, so the statements after it may be split in the wrong place. Use a constant sql_mode without NO_BACKSLASH_ESCAPES and ANSI, and utf8mb4, or check the rest of the file by hand.';
+
+/** Settings that change neither the meaning of later SQL nor its locks, and those that are handled on their own. */
+const HARMLESS_SETTINGS =
+  /^(SQL_MODE|FOREIGN_KEY_CHECKS|UNIQUE_CHECKS|CHARACTER_SET_\w+|COLLATION_CONNECTION|TIME_ZONE|AUTOCOMMIT|LOCK_WAIT_TIMEOUT|INNODB_LOCK_WAIT_TIMEOUT|WAIT_TIMEOUT|INTERACTIVE_TIMEOUT|NET_(READ|WRITE)_TIMEOUT|MAX_EXECUTION_TIME|SQL_NOTES|SQL_WARNINGS|SQL_SAFE_UPDATES|SQL_QUOTE_SHOW_CREATE|GROUP_CONCAT_MAX_LEN|TMP_TABLE_SIZE|MAX_HEAP_TABLE_SIZE|SORT_BUFFER_SIZE|TRANSACTION_ISOLATION|TX_ISOLATION|DEFAULT_STORAGE_ENGINE|INNODB_STRICT_MODE|EXPLICIT_DEFAULTS_FOR_TIMESTAMP|CTE_MAX_RECURSION_DEPTH|INNODB_DDL_THREADS|INNODB_DDL_BUFFER_SIZE|INNODB_PARALLEL_READ_THREADS|INFORMATION_SCHEMA_STATS_EXPIRY)$/;
 
 /** Every mode that leaves quotes and backslashes alone. */
 const HARMLESS_MODES = new Set(
@@ -164,9 +168,10 @@ function collectQuoting(raw: RawStatement, stmt: Statement): void {
       const target = part.slice(0, at).filter((t) => t.text !== ':');
       const value = part.slice(at + 1);
       const name = plain(target.at(-1));
-      if (name !== 'SQL_MODE' && target.some((t, i) => i < target.length - 1 && /^(GLOBAL|PERSIST|PERSIST_ONLY)$/.test(plain(t)))) {
-        stmt.unchecked.push({ offset: raw.start, what: 'A setting for the whole server' });
-      }
+      const isUserVariable = target.length === 2 && target[0]!.text === '@';
+      if (target.some((t, i) => i < target.length - 1 && /^(GLOBAL|PERSIST|PERSIST_ONLY)$/.test(plain(t)))) {
+        if (name !== 'SQL_MODE') stmt.unchecked.push({ offset: raw.start, what: 'A setting for the whole server' });
+      } else if (!isUserVariable && !HARMLESS_SETTINGS.test(name)) stmt.unchecked.push({ offset: raw.start, what: 'This setting' });
       if (target.length === 2 && target[0]!.text === '@') {
         // SET @OLD_SQL_MODE = @@SQL_MODE
         assigned.add(name);

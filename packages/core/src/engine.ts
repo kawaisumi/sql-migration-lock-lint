@@ -1,4 +1,4 @@
-import { SchemaHistory } from './history.js';
+import { SchemaHistory, UNKNOWN_SCHEMA } from './history.js';
 import { getAdapter } from './parser/index.js';
 import { SqlParseError } from './parser/error.js';
 import { lex, type RawStatement } from './parser/lexer.js';
@@ -169,6 +169,8 @@ export function lint(source: string, options: LintOptions): LintResult {
 
   const memos = new Map<string, Map<string, unknown>>();
   const mayBeWrapped = dialect === 'postgres' && mode === 'migration' && !comments.some((c) => OPTS_OUT.test(c.text));
+  /** A foreign key passes changes on, so an UPDATE or DELETE can reach other tables. */
+  let cascades = false;
   let assumedTransaction = mayBeWrapped && options.singleTransaction === true;
   // CONCURRENTLY fails in a transaction, so a file with it is not wrapped in one.
   // A comment that contradicts the setting does not hide what it is about.
@@ -221,6 +223,7 @@ export function lint(source: string, options: LintOptions): LintResult {
     const open = raw.tokens.find((t) => (t.type === 'string' || t.type === 'quoted') && findPlaceholder(t.raw) !== undefined);
     // The value could end the string.
     if (open) stmt.unchecked.push({ offset: open.start, what: 'A string or quoted name with a ${placeholder} of unknown value' });
+    if (cascades && stmt.facts.some((f) => f.fact === 'dml')) stmt.unchecked.push({ offset: stmt.offset, what: 'What a new foreign key with ON DELETE or ON UPDATE passes on' });
     for (const u of stmt.unchecked) {
       report(UNCHECKED_STATEMENT, 'info', uncheckedFinding(u.what, u.offset), raw.end, raw);
     }
@@ -240,7 +243,7 @@ export function lint(source: string, options: LintOptions): LintResult {
         history,
         reported,
         isNewTable: (t) => newTables.get(history.resolve(t)) === 'new',
-        isNewColumn: (t, c) => newColumns.get(history.resolve(t))?.has(c.toLowerCase()) === true,
+        isNewColumn: (t, c) => newColumns.get(history.resolve(t))?.has(history.key(c)) === true,
         isNewIndex: (n) => newIndexes.has(n),
         inTransaction,
         assumedTransaction,
@@ -295,14 +298,15 @@ export function lint(source: string, options: LintOptions): LintResult {
         // Other new tables may be linked to these, so none of them can be told apart any more.
         newTables.clear();
       }
+      if (op.op === 'add_constraint' && op.cascades && newTables.get(history.resolve(op.table)) !== 'new') cascades = true;
       if (op.op === 'drop_table') for (const t of op.tables) newTables.delete(history.resolve(t));
       history.apply(op);
       if (op.op === 'add_column' && !op.ifNotExists) {
         const table = history.resolve(op.table);
-        newColumns.set(table, (newColumns.get(table) ?? new Set()).add(op.column.toLowerCase()));
+        newColumns.set(table, (newColumns.get(table) ?? new Set()).add(history.key(op.column)));
       } else if (op.op === 'drop_column' || op.op === 'rename_column' || (op.op === 'change_type' && op.newName !== undefined)) {
         // The name can now stand for another column.
-        newColumns.get(history.resolve(op.table))?.delete(op.column.toLowerCase());
+        newColumns.get(history.resolve(op.table))?.delete(history.key(op.column));
       }
       if (op.op === 'create_table') {
         if (op.untilCommit) untilCommit.push(op.table);
@@ -352,6 +356,7 @@ export function lint(source: string, options: LintOptions): LintResult {
         session = { ...session, localTimeout: false };
       } else if (s.effect === 'rollback_to') undo({ ...session, timeout: false, localTimeout: false });
       else if (s.effect === 'schema') {
+        if (s.byRole && session.schema !== undefined && session.schema !== UNKNOWN_SCHEMA) continue;
         if (s.local) schemaBeforeLocal ??= { name: session.schema };
         else schemaBeforeLocal = undefined;
         useSchema(s.name);

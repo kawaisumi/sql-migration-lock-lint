@@ -228,6 +228,8 @@ export type DdlOp = OpBase &
         usingIndex?: boolean;
         /** Table that a foreign key points to. */
         references?: string;
+        /** ON DELETE or ON UPDATE changes rows of this table too. */
+        cascades?: boolean;
         /** Column that the clause adds together with the constraint. */
         inlineColumn?: string;
         /** Source range of the definition, without CONSTRAINT <name>. */
@@ -286,7 +288,8 @@ export type SessionEffect =
   | { effect: 'end'; rollback?: boolean }
   | { effect: 'rollback_to' }
   /** USE, or a new search_path. Undefined: back to the default. */
-  | { effect: 'schema'; name: string | undefined; local: boolean }
+  /** byRole: only matters while "$user" is part of the search_path. */
+  | { effect: 'schema'; name: string | undefined; local: boolean; byRole?: boolean }
   | { effect: 'lock_timeout'; enabled: boolean; local: boolean }
   | { effect: 'foreign_key_checks'; enabled: boolean }
   /** DISCARD TEMP or ALL. */
