@@ -23,7 +23,7 @@ No problems found (1 file, 1 statement checked)
 
 ## Why you can trust the answers
 
-- **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36, 8.4, 9.0, 9.1 and 9.5, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, also for tables with a `FULLTEXT` or functional index, compression, partitions or used up row versions, and executes the suggested SQL. CI repeats this every week.
+- **Checked against real servers.** [`verify/`](verify) runs the DDL on MySQL 8.0.11, 8.0.12, 8.0.20, 8.0.28, 8.0.29, 8.0.30, 8.0.36, 8.4.8, 8.4.9, 9.0, 9.1 and 9.7, and on PostgreSQL 14 to 18. It compares locks, table rewrites and accepted clauses with what the linter says, also for tables with a `FULLTEXT` or functional index, compression, partitions or used up row versions, and executes the suggested SQL. CI repeats this every week.
 - **Deterministic.** No model, no network access, no database connection. The same input always gives the same result.
 - **No silent pass.** SQL that cannot be parsed is reported as `PARSE_ERROR`, which can be lowered to a warning but not switched off. A statement that no rule covers is listed as unchecked.
 - **Your data stays out of the reports.** String literals from your SQL never appear in any output.

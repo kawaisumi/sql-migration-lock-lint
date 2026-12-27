@@ -144,11 +144,13 @@ describe('the state of the table decides', () => {
     ['virtual column: INSTANT', PLAIN, 'ALTER TABLE t DROP COLUMN v, ALGORITHM=INSTANT;', []],
     ['virtual and stored column in one statement: no INPLACE', PLAIN, 'ALTER TABLE t DROP COLUMN v, DROP COLUMN a, ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE']],
     ['functional index: no INPLACE ADD COLUMN', FUNCTIONAL, 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE']],
+    ['... INPLACE works from 8.4.9 on', FUNCTIONAL, 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INPLACE, LOCK=NONE;', [], '8.4.9'],
+    ['... but not on 9.1', FUNCTIONAL, 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE'], '9.1.0'],
     ['... INSTANT works', FUNCTIONAL, 'ALTER TABLE t ADD COLUMN z INT, ALGORITHM=INSTANT;', []],
     ['new virtual column does not slow down an unrelated index', PLAIN, 'ALTER TABLE t ADD COLUMN z INT AS (a) VIRTUAL, ADD INDEX i (a), ALGORITHM=INPLACE, LOCK=NONE;', []],
     ['... but an index on it', PLAIN, 'ALTER TABLE t ADD COLUMN z INT AS (a) VIRTUAL, ADD INDEX i (z), ALGORITHM=INPLACE, LOCK=NONE;', ['error NONE']],
     ['a rename takes no LOCK=NONE', PLAIN, 'ALTER TABLE t RENAME TO t2, LOCK=NONE;', ['error NONE']],
-  ])('%s', (_, create, sql, expected) => expect(run(create, sql)).toEqual(expected));
+  ])('%s', (_, create, sql, expected, version = '8.0.36') => expect(run(create as string, sql as string, version as string)).toEqual(expected));
 
   it('8.0.29: offers INPLACE only where the server accepts it', () => {
     const o: LintOptions = { dialect: 'mysql', version: '8.0.29' };

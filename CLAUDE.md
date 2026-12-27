@@ -50,3 +50,4 @@ First line `-- test: dialect=mysql version=8.0.28`. `-- expect: rule-a, rule-b` 
 - An index on an expression blocks writes while it is built (0016).
 - MySQL accepts `INSTANT` for some changes where it refuses `INPLACE`: stored columns next to virtual ones, or on a table with a functional index. Classify with the algorithm that the statement asks for.
 - node-sql-parser takes exponential time on nested `CAST` and `TRIM`. Untrusted SQL only runs in the worker, and nesting is limited.
+- A Docker tag such as `mysql:8.4` moves to newer patches, which can behave differently (8.4.8 and 8.4.9 do). Pin the patch in `verify/`.

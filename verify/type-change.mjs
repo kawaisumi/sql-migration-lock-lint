@@ -135,7 +135,8 @@ async function check(database, version, name) {
   if (problems.length > 0) return { count, problems };
   const [wrong] = run('SELECT COUNT(*) FROM t WHERE code <> factor * id OR code IS NULL;');
   if (wrong !== '0') problems.push(`${wrong} rows lost a write`);
-  const state = run(database.state);
+  // Before 8.0.19 MySQL still shows a display width.
+  const state = run(database.state).map((line) => line.replace('bigint(20)', 'bigint'));
   if (state.join('|') !== database.expected.join('|')) problems.push(`definition: ${state.join(' | ')}\n    expected: ${database.expected.join(' | ')}`);
   run('INSERT INTO t (id, code) VALUES (9000000, 5000000000);');
   return { count, problems };

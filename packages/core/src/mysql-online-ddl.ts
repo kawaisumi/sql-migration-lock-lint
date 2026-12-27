@@ -51,9 +51,10 @@ export function classifyMysqlOps(ops: DdlOp[], table: string, v: Version, histor
       (op.op === 'add_column' && op.type?.generated === 'VIRTUAL') ||
       (op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated === 'VIRTUAL'),
   );
-  // A functional index is a hidden virtual column.
+  // A functional index is a hidden virtual column. From 8.4.9 and 9.7 on, one that stays as it is no longer matters.
+  const relaxed = atLeast(v, 9, 7) || (v[0] === 8 && atLeast(v, 8, 4, 9));
   const functional =
-    (info?.indexes.some((i) => i.functional) ?? false) || ops.some((op) => op.op === 'mysql_other' && op.index?.functional);
+    (info?.indexes.some((i) => i.functional && (!relaxed || dropped.has(i.name?.toLowerCase() ?? ''))) ?? false) || ops.some((op) => op.op === 'mysql_other' && op.index?.functional);
   const moves = ops.map((op, i) => movesRows(op, classes[i]!, info));
   return classes.map((cls, i) => {
     const op = ops[i]!;

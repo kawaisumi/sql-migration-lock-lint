@@ -13,7 +13,7 @@
 import { initialize, lint, SchemaHistory } from '../packages/core/dist/index.js';
 import { docker, inBatches, MYSQL, withContainer } from './docker.mjs';
 
-const VERSIONS = ['8.0.11', '8.0.12', '8.0.20', '8.0.28', '8.0.29', '8.0.30', '8.0.36', '8.4', '9.0', '9.1', '9.5'];
+const VERSIONS = ['8.0.11', '8.0.12', '8.0.20', '8.0.28', '8.0.29', '8.0.30', '8.0.36', '8.4.8', '8.4.9', '9.0', '9.1', '9.7.1'];
 
 const CREATE_U = 'CREATE TABLE u (id INT PRIMARY KEY);';
 const COLUMNS = `id INT PRIMARY KEY, a INT, b VARCHAR(50), c VARCHAR(50) CHARACTER SET latin1, d INT NOT NULL DEFAULT 1,
