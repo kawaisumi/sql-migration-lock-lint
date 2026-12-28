@@ -323,6 +323,15 @@ The comment covers one statement: the one on its line, or the next one. `lock-li
 
 [squawk](https://github.com/sbdchd/squawk) and [MigrationPilot](https://github.com/mickelsamuel/migrationpilot) have many more rules for PostgreSQL. Use one of them if PostgreSQL is all you need. This project focuses on MySQL patch-level differences, on verified answers, and on one tool for both databases.
 
+## Who maintains it and how it is checked
+
+This project is maintained by [kawaisumi](https://github.com/kawaisumi) and developed with help from Claude, an AI model by Anthropic. What stands behind its answers:
+
+- **Real servers.** Scripts in [`verify/`](verify) run DDL on MySQL and PostgreSQL in Docker and compare locks, rewrites and accepted clauses with what the linter says. CI runs them on every change to `main` and every week.
+- **Tests.** CI builds, type checks and tests on Node.js 20, 22 and 24.
+- **Attack tests.** A separate AI agent tried to get a wrong `safe`, to crash or hang the tool and to make it leak text. What was fixed got a regression test.
+- **Known limits** are listed under [Limits](#limits). This is not a security audit, and a `safe` verdict is not a go-ahead for production.
+
 ## Development
 
 See [CLAUDE.md](CLAUDE.md) for the working rules and [SECURITY.md](SECURITY.md) for the threat model. MIT licensed.

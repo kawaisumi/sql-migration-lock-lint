@@ -7,6 +7,12 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 - `pnpm check`: build, type check and all tests. Run it before every commit. The CLI and MCP tests use `dist`, so build first.
 - `pnpm verify:mysql [version]`, `pnpm verify:postgres [version]`, `pnpm verify:type-change [image]`: compare with real servers in Docker. Run them when a rule, `mysql-online-ddl.ts`, a lock table or a rewrite guide changes. `DOCKER="sudo docker"` if needed.
 
+## Commits
+
+- The maintainer is author and committer of every commit: `user.name` `kawaisumi`, `user.email` `83573578+kawaisumi@users.noreply.github.com`. The default of a cloud session is Claude, so set both first.
+- A message ends with `Assisted-by: Claude`, never with a `Co-Authored-By` line for an AI.
+- `scripts/check-authors.sh` (CI job `authors`, test `authors.test.ts`) checks every commit after `1d7e52d`. Older commits stay as they are. Do not rewrite history.
+
 ## When something goes wrong more than once
 
 1. Add a fixture in `fixtures/regressions/NNNN-name.sql` that fails without the fix. Tests pick it up on their own. Where a fixture line cannot express it, use `packages/core/test/regressions.test.ts`.
@@ -85,3 +91,4 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - An example that people copy must work for both databases as it is. No server version belongs in it.
 - `list.map(show)` hands over the index as a second argument, and `displayPath` of the CLI took it as a directory. Write `map((x) => f(x))` for a function that was passed in, and test each message through the built CLI, not only the core.
 - A setting counts only where it certainly runs: `SET` or a plain `SELECT set_config(...)` with constants. Below `EXPLAIN`, `WITH`, `WHERE`, `CASE` or in `DO` it counts as not known.
+- A cloud session commits as Claude unless told otherwise, which leaves the maintainer out. See "Commits".

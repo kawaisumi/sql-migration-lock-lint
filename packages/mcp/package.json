@@ -1,6 +1,7 @@
 {
   "name": "sql-migration-lock-lint-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "mcpName": "io.github.kawaisumi/sql-migration-lock-lint",
   "description": "MCP server that lets AI coding agents check MySQL and PostgreSQL migrations for table locks and rewrites, with concrete safe rewrites.",
   "license": "MIT",
   "type": "module",
