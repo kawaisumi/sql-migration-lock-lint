@@ -42,7 +42,7 @@ export function loadFixtures(): Fixture[] {
       return {
         name: relative(FIXTURES, path),
         sql,
-        options: { dialect: params.dialect as Dialect, version: params.version, ...(params.mode ? { mode: params.mode } : {}), ...(params.singleTransaction ? { singleTransaction: params.singleTransaction === 'true' } : {}) },
+        options: { dialect: params.dialect as Dialect, version: params.version, ...(params.mode ? { mode: params.mode } : {}), ...(params.runner ? { runner: params.runner } : {}), ...(params.singleTransaction ? { singleTransaction: params.singleTransaction === 'true' } : {}) },
         expected: expected.sort(),
         severities,
         ok,

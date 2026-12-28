@@ -47,13 +47,21 @@ export interface Server {
 }
 
 const BREAKPOINT = '--> statement-breakpoint';
+const AMBIGUOUS = 'Drizzle splits the file at this marker and runs what follows it, and every other tool reads the rest of the line as a comment. End the statement with ";" before the marker, and put nothing else on its line.';
+
+/**
+ * What the tool that runs the file does with the marker of Drizzle. split: a new
+ * statement starts after it, also in a comment. comment: it means nothing.
+ * unknown: only accepted where both come to the same.
+ */
+export type Breakpoints = 'split' | 'comment' | 'unknown';
 
 /**
  * Splits a file into statements. Knows about strings, quoted identifiers,
  * comments, dollar quoting, MySQL executable comments, DELIMITER, Drizzle
  * breakpoints and BEGIN ATOMIC bodies.
  */
-export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
+export function lex(sql: string, dialect: Dialect, server?: Server, breakpoints: Breakpoints = 'unknown'): LexResult {
   const statements: RawStatement[] = [];
   const comments: Comment[] = [];
   const mysql = dialect === 'mysql';
@@ -110,7 +118,7 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
 
     // Line comments. MySQL needs a space or control character after "--".
     const dashes = c === '-' && next === '-';
-    const breakpoint = dashes && sql.startsWith(BREAKPOINT, i);
+    const breakpoint = dashes && breakpoints !== 'comment' && sql.startsWith(BREAKPOINT, i);
     if (
       (dashes && (!mysql || breakpoint || i + 2 >= n || /[\u0000-\u0020\u007f]/.test(sql[i + 2]!))) ||
       (mysql && c === '#')
@@ -121,16 +129,27 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
       let end = eol.exec(sql)?.index ?? n;
       // Drizzle splits the file wherever this text stands, also in a comment, and runs what follows it.
       // In a string or block comment the server refuses the part before it, so nothing after it runs.
-      const marker = sql.slice(i, end).indexOf(BREAKPOINT);
+      const eolAt = end;
+      const marker = breakpoints === 'comment' ? -1 : sql.slice(i, end).indexOf(BREAKPOINT);
       if (marker >= 0) end = i + marker;
       if (end > i) comments.push({ start: i, end, text: sql.slice(i + (c === '#' ? 1 : 2), end).trim() });
       if (marker >= 0) {
+        // MySQL refuses "-->", so there only Drizzle can run a statement that goes on until it.
+        const goesOn = tokens.length > 0 && !(mysql && breakpoint);
+        const at = end;
         flush();
         end += BREAKPOINT.length;
+        if (breakpoints === 'unknown' && (goesOn || trim(sql.slice(end, eolAt)) !== '')) {
+          fail(at, AMBIGUOUS);
+          flush();
+          end = eolAt;
+        }
       }
       i = end;
       continue;
     }
+
+    if (mysql && dashes && sql.startsWith(BREAKPOINT, i)) fail(i, 'Only Drizzle knows this marker. MySQL needs a space after "--" and refuses it.');
 
     if (c === '/' && next === '*') {
       // MySQL runs the content of /*! ... */, so it has to be linted.

@@ -1,5 +1,6 @@
 import type { DdlOp, Dialect, LockImpact, Statement } from '../types.js';
 import { hasNoImplicitDefault } from '../mysql-online-ddl.js';
+import { setLockTimeout } from '../lock-timeout.js';
 import { displayName, quoteName, renderType } from '../sql-text.js';
 import { bestAddColumnClause, INPLACE } from './mysql.js';
 import { constraintName } from './postgres.js';
@@ -188,6 +189,7 @@ export const requiredColumnWithoutDefault: Rule = {
         'Applies to every version. DEFAULT NULL counts as no default.',
         'Not reported for tables that the same file created, and for serial, identity and generated columns.',
         'Prisma writes such a statement for a required field without @default, which includes @updatedAt.',
+        'Not found: a default that computes to NULL, such as nullif(1, 1), and a domain that is NOT NULL.',
       ],
       unsafe: 'ALTER TABLE users ADD COLUMN updated_at timestamptz NOT NULL;',
       safe: 'ALTER TABLE users ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();',
@@ -201,6 +203,7 @@ export const requiredColumnWithoutDefault: Rule = {
         "Other types, TIMESTAMP included, silently get 0 or '' in the existing rows.",
         'Not reported for tables that the same file created.',
         'Prisma writes such a statement for a required DateTime field without @default, which includes @updatedAt.',
+        "Not found: a zero date as the default, a date column that is the PRIMARY KEY, and UNIQUE, where several rows get the same 0 or ''.",
       ],
       unsafe: 'ALTER TABLE users ADD COLUMN updated_at DATETIME(3) NOT NULL;',
       safe: 'ALTER TABLE users ADD COLUMN updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), ALGORITHM=INSTANT;',
@@ -229,6 +232,7 @@ export const requiredColumnWithoutDefault: Rule = {
             steps: [
               `If one value fits every existing row, add DEFAULT <value> to the column. ${mysql ? 'A constant or CURRENT_TIMESTAMP keeps it INSTANT.' : 'A constant or now() does not rewrite the table.'} In a Prisma schema that is @default(...), for example @default(now()) next to @updatedAt.`,
               'Otherwise follow template, with each statement in a migration or transaction of its own. Before the last step, deploy code that always writes the column.',
+              ...(stmt.tokens.some((t) => MORE_THAN_TYPE.test(t.text)) ? ['template has the type only. Take over the rest of the definition, such as COLLATE, COMMENT, CHECK or REFERENCES.'] : []),
               'Only if the table is empty everywhere, add: -- lock-lint-ignore sql/required-column-without-default: <how you know that it is empty>',
             ],
             template: nullableFirst(op.table, op.column, renderType(type, stmt.dialect), stmt.dialect, ctx),
@@ -238,6 +242,8 @@ export const requiredColumnWithoutDefault: Rule = {
     });
   },
 };
+
+const MORE_THAN_TYPE = /^(?:COLLATE|COMMENT|CHARACTER|CHARSET|CHECK|REFERENCES|UNIQUE|PRIMARY|INVISIBLE|SRID)$/;
 
 /** verify/ runs this on tables with rows. */
 function nullableFirst(tableName: string, columnName: string, type: string, dialect: Dialect, ctx: RuleContext): string {
@@ -256,7 +262,7 @@ function nullableFirst(tableName: string, columnName: string, type: string, dial
   }
   const check = constraintName(tableName, columnName);
   return [
-    "SET lock_timeout = '5s';",
+    setLockTimeout(ctx.lockTimeoutLimit),
     `ALTER TABLE ${table} ADD COLUMN ${column} ${type};`,
     ...fill,
     `ALTER TABLE ${table} ADD CONSTRAINT ${check} CHECK (${column} IS NOT NULL) NOT VALID;`,

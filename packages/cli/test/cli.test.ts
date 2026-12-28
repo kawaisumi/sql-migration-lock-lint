@@ -24,7 +24,7 @@ const file = (name: string, content: string): void => {
 };
 
 const ERROR = 'CREATE INDEX i ON t (a);\n';
-const WARNING = 'ALTER TABLE t ADD COLUMN a int;\n';
+const WARNING = 'DROP TABLE t;\n';
 
 describe('exit codes', () => {
   it('1 for an error', () => {
@@ -374,6 +374,52 @@ describe('check: Prisma and Drizzle without any path', () => {
     const other = spawnSync(process.execPath, [MAIN, 'lint', `../${path}`, '-d', 'postgres'], { cwd: join(cwd, 'elsewhere'), encoding: 'utf8' });
     expect(other.stdout).toContain('pg/require-concurrent-index');
     expect(run(['lint', '-d', 'mysql'], 'SELECT 1;').stderr).toBe('');
+  });
+
+  it('a failed search, or a tool for another database, does not make SQL safe', () => {
+    const slow = "SET lock_timeout = '5s'; ALTER TABLE t ADD COLUMN x int; UPDATE t SET x = 1 WHERE a = 1;";
+    const verdict = (...args: string[]): string => JSON.parse(run(['lint', '-d', 'postgres', ...JSON_OUT, ...args], slow).stdout).summary.verdict;
+    file('broken/meta/_journal.json', '{');
+    expect(verdict()).toBe('unsafe');
+    expect(run(['lint', '-d', 'postgres'], slow).stderr).toContain('The search for Prisma and Drizzle failed');
+    expect(verdict('--no-single-transaction')).toBe('safe');
+    execFileSync('rm', ['-r', join(cwd, 'broken')]);
+
+    copy('drizzle-postgresql', 'packages/db');
+    copy('prisma-6-mysql', 'apps/a');
+    const near = spawnSync(process.execPath, [MAIN, 'lint', '-d', 'postgres', '--fail-on', 'warning'], { cwd: join(cwd, 'apps/a'), input: slow, encoding: 'utf8' });
+    expect(near.stderr).toContain('The project uses Drizzle');
+    expect(near.status).toBe(1);
+  });
+
+  it('the configuration does not change how a tool runs its own migrations, the command line does', () => {
+    copy('prisma-6-postgresql');
+    const path = 'prisma/migrations/20261229000000_x/migration.sql';
+    file(path, "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY b ON t (a);\n");
+    file('.locklintrc.json', '{"dialect": "postgres", "singleTransaction": false}');
+    for (const args of [['--last', '1'], ['lint', path]]) {
+      expect(run(args).status, args[0]).toBe(1);
+      expect(run([...args, '--no-single-transaction']).status, args[0]).toBe(0);
+    }
+    // For SQL that is not one of them, the configuration says how it is run.
+    expect(run(['lint'], "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY b ON t (a);\n").status).toBe(0);
+  });
+
+  it('lock_timeout is a hint until the configuration switches it on', () => {
+    copy('prisma-6-postgresql');
+    file('prisma/migrations/20261229000000_x/migration.sql', 'ALTER TABLE t ADD COLUMN x int;');
+    const last = (): { status: number | null; verdict: string } => {
+      const r = run(['--last', '1', ...JSON_OUT]);
+      expect(r.stdout).toContain('pg/missing-lock-timeout');
+      return { status: r.status, verdict: JSON.parse(r.stdout).summary.verdict };
+    };
+    expect(last()).toEqual({ status: 0, verdict: 'safe' });
+    // The line that README shows.
+    const line = /^    ("pg\/missing-lock-timeout": .*)$/m.exec(readFileSync(new URL('../../../README.md', import.meta.url), 'utf8'))![1]!;
+    file('.locklintrc.json', `{ "rules": { ${line.replace(/,$/, '')} } }`);
+    expect(last()).toEqual({ status: 1, verdict: 'unsafe' });
+    file('.locklintrc.json', '{ "rules": { "pg/missing-lock-timeout": ["error", { "maxTimeout": "soon" }] } }');
+    expect(run([]).status).toBe(2);
   });
 
   it('a file that one tool runs is not judged by the rules of the other', () => {

@@ -79,7 +79,9 @@ npx sql-migration-lock-lint --only changed --version 16
 - Prisma 8 no longer writes `.sql` files. The linter reads the SQL in `ops.json` and names the lines there. To change it, edit `migration.ts` and let Prisma write `ops.json` again. JSON has no comments, so an exception needs a rule setting in `.locklintrc.json`.
 - Hidden directories, `node_modules`, `dist`, `build`, `coverage` and `vendor` are not searched. Links and directories that cannot be read are named. With `--only`, a changed migration in such a place is reported as not checked.
 - An empty `ops.json`, a missing migration file, a broken journal or a symbolic link is reported as not checked.
-- When the Drizzle journal changed, `--only` reports every entry that is as new as the changed files, because an old file can have a new entry.
+- When the Drizzle journal changed, `--only` reports every entry that is as new as the changed files, because an old file can have a new entry. An entry with an older time than those files is not reported: its file was, when it was added.
+- Prisma and Drizzle can share a directory. Each file is then checked the way its tool runs it. `.sql` files among the migrations that no tool runs are named, but not checked.
+- When the search fails, for example at a broken journal, `lint` and `lint_sql` say so and check PostgreSQL SQL as if either tool could run it.
 - Drizzle runs everything that is pending in one transaction, but the linter looks at each migration on its own. Deploy a migration that takes a lock and the slow one that follows it separately.
 - SQLite, SQL Server and other databases are named and skipped. When nothing is left to check, the exit code is 2.
 - For Django, Laravel, Knex, Flyway and others, pass the `.sql` files or their directory to `lock-lint lint`.
@@ -107,6 +109,8 @@ jobs:
       - run: git diff -z --name-only --diff-filter=d HEAD^1 > "$RUNNER_TEMP/changed"
       # Many answers depend on the server version, so add yours: --version 8.0.36 (MySQL) or --version 16 (PostgreSQL).
       # Without it the oldest supported release is assumed.
+      # Large, busy PostgreSQL tables? Require a lock_timeout: put this into .locklintrc.json
+      # { "rules": { "pg/missing-lock-timeout": ["error", { "maxTimeout": "5s" }] } }
       - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed"
 ```
 
@@ -164,7 +168,7 @@ Without `--version` the oldest supported release is assumed (MySQL 8.0.0, Postgr
 
 ### Transactions (PostgreSQL)
 
-A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. For Prisma and Drizzle this is known, also for a single file, stdin and `lint_sql` in a project that uses them. For SQL that you run by hand there, add `--no-single-transaction`. For other tools, tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
+A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. For Prisma and Drizzle this is known, also for a single file, stdin and `lint_sql` in a project that uses them. For SQL that you run by hand there, add `--no-single-transaction`. The configuration does not change how the two run their own migrations. For other tools, tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
 
 A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by `-- lock-lint-no-transaction`. If the setting says `true` and a comment says otherwise, a lock that would last is still listed and the verdict is `acknowledged`.
 
@@ -220,7 +224,7 @@ A line such as this in `CLAUDE.md` or `AGENTS.md` makes agents use it:
 | `pg/constraint-without-not-valid` | error | `ADD FOREIGN KEY` / `ADD CHECK` without `NOT VALID` |
 | `pg/not-null-without-not-valid` | error | `SET NOT NULL` without a validated `CHECK` |
 | `pg/alter-column-type-rewrite` | error | `ALTER COLUMN TYPE` that rewrites the table |
-| `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout`, or with one above 10 minutes |
+| `pg/missing-lock-timeout` | info | Blocking DDL without `lock_timeout`, or with one above 10 seconds. [Can be made strict](#lock_timeout) |
 | `pg/long-lock-in-transaction` | error, warning | `VALIDATE CONSTRAINT`, a large `UPDATE` or `INSERT ... SELECT` while the same transaction holds a lock that blocks writes |
 | `sql/required-column-without-default` | error | `ADD COLUMN ... NOT NULL` without a default, which fails when the table has rows. In MySQL only date and spatial types |
 | `sql/data-loss` | warning | `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, and dropping a partition, schema or database |
@@ -234,13 +238,29 @@ Severity follows from what happens to your users. **Error**: writes are blocked 
 
 Tables created in the same run are exempt from the locking rules. After `CREATE TABLE IF NOT EXISTS` the table may have existed before, so findings are kept, one level lower.
 
+### `lock_timeout`
+
+Even an instant `ALTER TABLE` waits while a long query uses the table, and everything that comes later waits behind it. `lock_timeout` ends that wait. A migration without it is fine most of the time, so by default this is a hint, and the verdict can still be `safe`. With large, busy tables, switch it on in `.locklintrc.json`:
+
+```json
+{
+  "rules": {
+    "pg/missing-lock-timeout": ["error", { "maxTimeout": "5s" }]
+  }
+}
+```
+
+- `"error"` makes such a migration `unsafe` and fails CI. `"warning"` makes it `unsafe`, but CI fails only with `--fail-on warning`. `"off"` also removes the hint.
+- `maxTimeout` is the longest `lock_timeout` that you accept, such as `"5s"` or `"500ms"`. Without it the limit is 10 seconds, the value that [Strong Migrations](https://github.com/ankane/strong_migrations#migration-timeouts) recommends. [squawk](https://github.com/sbdchd/squawk/blob/master/docs/docs/safe_migrations.md) recommends 1 second.
+- A timeout that is set for the database role or in the connection string cannot be seen in the SQL. Leave the rule at its default then.
+
 ### Verdict
 
 Every result has a `verdict`, so "nothing found" is never confused with "nothing checked":
 
 | Verdict | Meaning |
 | --- | --- |
-| `safe` | Every statement was checked, and at most hints are left |
+| `safe` | Every statement was checked, and at most hints are left, such as a missing `lock_timeout` |
 | `acknowledged` | Nothing is left to fix, but the SQL accepts an effect that a person has to know about: a clause such as `LOCK=SHARED` on a change that cannot run online, an ignore comment, or a severity that the configuration lowered to `info` |
 | `unchecked` | Nothing was found, but some statements have no rule or call an unknown function. Each one is listed as `UNCHECKED_STATEMENT` (info). Also when a finding was lowered to a hint, because the table may be new |
 | `unsafe` | At least one error or warning |

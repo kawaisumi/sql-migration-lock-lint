@@ -88,10 +88,10 @@ function checkVersion(dialect: Dialect, version: string | undefined): void {
 }
 
 /** Checks one history. Returns a result for each file that is not only context. */
-async function lintHistory(engine: EngineHost, files: LoadedMigration[], options: Omit<LintOptions, 'history'>, runs: RunBy[][] = []): Promise<FileResult[]> {
+async function lintHistory(engine: EngineHost, files: LoadedMigration[], options: Omit<LintOptions, 'history'>, runs?: RunBy[][]): Promise<FileResult[]> {
   try {
-    const linted = await lintAsRun(engine, { files: files.map(({ lines: _l, problems: _p, ...f }) => f), options }, runs);
     const reported = files.filter((f) => !f.historyOnly);
+    const linted = await lintAsRun(engine, { files: files.map(({ lines: _l, problems: _p, ...f }) => f), options }, runs ?? reported.map(() => []));
     return linted.map((result, i) => ({ file: reported[i]!.name, ...finishResult(result, reported[i]!) }));
   } catch (e) {
     if (!(e instanceof LintFailure)) throw e;
@@ -128,9 +128,8 @@ async function runLint(targets: string[], flags: LintFlags & { history?: string 
     ...earlier.map((path) => ({ ...read(path), historyOnly: true })),
     ...(stdin ? [{ name: 'stdin.sql', sql: await readStdin(), problems: [] }] : files.map(read)),
   ];
-  // What the call or the configuration says about transactions wins.
-  const known = options.mode === 'query' || options.singleTransaction !== undefined;
-  const { runs, note } = known ? { runs: [], note: undefined } : projectRuns(dialect, stdin ? [undefined] : files);
+  const setting = flags.singleTransaction !== undefined || options.mode === 'query' ? 'call' : options.singleTransaction !== undefined ? 'configuration' : undefined;
+  const { runs, note } = projectRuns(dialect, stdin ? [undefined] : files, setting);
   if (note !== undefined) process.stderr.write(`${note}\n`);
   const results = await withEngine((engine) => lintHistory(engine, sources, { ...options, dialect }, runs));
   for (const link of links) {
@@ -160,9 +159,12 @@ async function runCheck(directory: string, flags: CheckFlags): Promise<number> {
   checkVersion(dialect, version);
   for (const note of notes) process.stderr.write(`${defuse(note)}\n`);
   if (sets.length + unknown.length === 0) process.stderr.write('The list for --only names no migration, so there is nothing to check.\n');
+  // The configuration does not change how a tool runs its own migrations.
+  const { singleTransaction: _, ...rest } = options;
+  const own = flags.singleTransaction === undefined ? rest : options;
   const results = await withEngine(async (engine) => {
     const all: FileResult[] = [];
-    for (const { set, files } of sets) all.push(...(await lintHistory(engine, files, { ...options, dialect, runner: set.runner })));
+    for (const { set, files } of sets) all.push(...(await lintHistory(engine, files, { ...own, dialect, runner: set.runner })));
     return all;
   });
   for (const file of unknown) {

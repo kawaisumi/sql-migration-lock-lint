@@ -3,6 +3,7 @@ import { getAdapter } from './parser/index.js';
 import { SqlParseError } from './parser/error.js';
 import { lex, type RawStatement } from './parser/lexer.js';
 import { classifyMysqlOps, worst } from './mysql-online-ddl.js';
+import { DEFAULT_MAX_LOCK_TIMEOUT, timeoutMs } from './lock-timeout.js';
 import { expandPlaceholders, findPlaceholder, validatePlaceholders, type Expanded } from './placeholders.js';
 import { blocksWriters } from './rules/postgres.js';
 import { INVALID_SUPPRESSION, PARSE_ERROR, RULE_IDS, RULES, UNCHECKED_STATEMENT } from './rules/index.js';
@@ -43,9 +44,31 @@ export function validateRuleSettings(rules: Record<string, unknown>): Record<str
     if (Array.isArray(value) && (value.length > 2 || (value[1] !== undefined && !isPlainObject(value[1])))) {
       throw new Error(`Invalid options for ${id}. Use ["severity", { ... }].`);
     }
+    if (id === LOCK_TIMEOUT_RULE) lockTimeoutLimitOf(value as RuleSetting);
     out[id] = value as RuleSetting;
   }
   return out;
+}
+
+const LOCK_TIMEOUT_RULE = 'pg/missing-lock-timeout';
+
+/** The longest lock_timeout that is accepted. Throws, because a typo would otherwise loosen the check. */
+function lockTimeoutLimitOf(setting: RuleSetting | undefined): number {
+  const options = Array.isArray(setting) ? (setting[1] ?? {}) : {};
+  if (Object.keys(options).some((k) => k !== 'maxTimeout')) throw new Error(`${LOCK_TIMEOUT_RULE} has one option: maxTimeout.`);
+  const { maxTimeout } = options;
+  if (maxTimeout === undefined) return DEFAULT_MAX_LOCK_TIMEOUT;
+  const ms = typeof maxTimeout === 'string' || typeof maxTimeout === 'number' ? timeoutMs(String(maxTimeout)) : undefined;
+  if (ms === undefined) throw new Error(`maxTimeout of ${LOCK_TIMEOUT_RULE} must be a time above 0, for example "5s" or "500ms". A number means milliseconds.`);
+  return ms;
+}
+
+/** 'maybe': only SET LOCAL has it, and nobody knows whether there is a transaction. */
+function timeoutState({ timeout, localTimeout }: SessionState, inTransaction: boolean, limit: number): boolean | 'maybe' {
+  const fits = (ms: number | undefined): boolean => ms !== undefined && ms <= limit;
+  if (!localTimeout) return fits(timeout);
+  if (inTransaction || !fits(localTimeout.ms)) return fits(localTimeout.ms);
+  return fits(timeout) || 'maybe';
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -65,7 +88,12 @@ export function lint(source: string, options: LintOptions): LintResult {
   const { sql } = expanded;
   const position = new Positions(source, expanded);
 
-  const { statements, comments } = lex(sql, dialect, { version, given: options.version !== undefined });
+  const { statements, comments } = lex(
+    sql,
+    dialect,
+    { version, given: options.version !== undefined },
+    options.runner === undefined || options.runnerAssumed ? 'unknown' : options.runner === 'drizzle' ? 'split' : 'comment',
+  );
   const { directives, problems } = collectDirectives(comments, (o) => position.lineOf(o), statements);
   const suppressed = new Map<RawStatement, Map<number, Set<string>>>();
   for (const d of directives) {
@@ -170,6 +198,7 @@ export function lint(source: string, options: LintOptions): LintResult {
   }
 
   const memos = new Map<string, Map<string, unknown>>();
+  const lockTimeoutLimit = lockTimeoutLimitOf(settings[LOCK_TIMEOUT_RULE]);
   // What the tool does counts only where nobody has set it. Such a tool does not know the comments of the others.
   const runner = dialect === 'postgres' && mode === 'migration' && options.singleTransaction === undefined ? options.runner : undefined;
   // PostgreSQL runs a query of several statements as one transaction, and starts a new one after a COMMIT in it.
@@ -189,7 +218,7 @@ export function lint(source: string, options: LintOptions): LintResult {
   /** The BEGIN that nothing has ended yet. */
   let openedBy: RawStatement | undefined;
   const savedModes = new Set<string>();
-  let session: SessionState = { timeout: false, localTimeout: false, schema: undefined };
+  let session: SessionState = { timeout: undefined, localTimeout: undefined, schema: undefined };
   let beforeTransaction = session;
   let schemaBeforeLocal: { name: string | undefined } | undefined;
   let foreignKeyChecks = true;
@@ -268,7 +297,8 @@ export function lint(source: string, options: LintOptions): LintResult {
         heldLocks,
         following: (count) => following(index, count),
         isDown: options.isDown === true,
-        lockTimeoutSet: session.timeout || (session.localTimeout && (inTransaction || 'maybe')),
+        lockTimeoutSet: timeoutState(session, inTransaction, lockTimeoutLimit),
+        lockTimeoutLimit,
         foreignKeyChecks,
         isSuppressed: (offset) => isSuppressed(rule.id, raw, offset),
         memo,
@@ -374,8 +404,8 @@ export function lint(source: string, options: LintOptions): LintResult {
         if (s.rollback) undo(beforeTransaction);
         else if (schemaBeforeLocal) useSchema(schemaBeforeLocal.name);
         schemaBeforeLocal = undefined;
-        session = { ...session, localTimeout: false };
-      } else if (s.effect === 'rollback_to') undo({ ...session, timeout: false, localTimeout: false });
+        session = { ...session, localTimeout: undefined };
+      } else if (s.effect === 'rollback_to') undo({ ...session, timeout: undefined, localTimeout: undefined });
       else if (s.effect === 'schema') {
         if (s.byRole && session.schema !== undefined && session.schema !== UNKNOWN_SCHEMA) continue;
         if (s.local) schemaBeforeLocal ??= { name: session.schema };
@@ -386,7 +416,7 @@ export function lint(source: string, options: LintOptions): LintResult {
         history.dropTemporary();
         untilCommit = [];
         if (s.all) {
-          session = { timeout: false, localTimeout: false, schema: undefined };
+          session = { timeout: undefined, localTimeout: undefined, schema: undefined };
           useSchema(undefined);
         }
       } else if (s.effect === 'variable') {
@@ -397,8 +427,8 @@ export function lint(source: string, options: LintOptions): LintResult {
       } else if (s.effect === 'restore_sql_mode') {
         if (!savedModes.has(s.name)) parseError(raw, s.reason, s.offset);
       }
-      else if (s.local) session = { ...session, localTimeout: s.enabled };
-      else session = { ...session, timeout: s.enabled, localTimeout: s.enabled && session.localTimeout };
+      else if (s.local) session = { ...session, localTimeout: { ms: s.ms } };
+      else session = { ...session, timeout: s.ms, localTimeout: undefined };
     }
   }
 
@@ -409,8 +439,10 @@ export function lint(source: string, options: LintOptions): LintResult {
 }
 
 interface SessionState {
-  timeout: boolean;
-  localTimeout: boolean;
+  /** Milliseconds. Undefined: none. */
+  timeout: number | undefined;
+  /** SET LOCAL, which wins until the end of the transaction. */
+  localTimeout: { ms: number | undefined } | undefined;
   schema: string | undefined;
 }
 

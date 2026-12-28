@@ -54,6 +54,8 @@ export interface RuleContext {
   isDown: boolean;
   /** 'maybe': SET LOCAL, which only works if the migration tool opens a transaction. */
   lockTimeoutSet: boolean | 'maybe';
+  /** Longest lock_timeout that is accepted, in milliseconds. */
+  lockTimeoutLimit: number;
   foreignKeyChecks: boolean;
   /** True when a comment suppresses this rule at the offset. */
   isSuppressed(offset: number): boolean;

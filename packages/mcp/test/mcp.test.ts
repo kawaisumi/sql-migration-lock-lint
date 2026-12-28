@@ -336,6 +336,17 @@ describe('configuration and generated migrations', () => {
       const byHand = (await own.call('lint_sql', { sql: index, singleTransaction: false })).structuredContent;
       expect(byHand.verdict).toBe('safe');
       expect(byHand.runBy).toBeUndefined();
+      const added = 'ALTER TABLE t ADD COLUMN x int;';
+      expect(await verdicts(added)).toEqual(Array(4).fill('safe'));
+      writeFileSync(join(orm, '.locklintrc.json'), '{ "rules": { "pg/missing-lock-timeout": ["error", { "maxTimeout": "2s" }] } }');
+      expect(await verdicts(added)).toEqual(Array(4).fill('unsafe'));
+      expect(await verdicts(`SET lock_timeout = '3s'; ${added}`)).toEqual(Array(4).fill('unsafe'));
+      expect(await verdicts(`SET lock_timeout = '2s'; ${added}`)).toEqual(Array(4).fill('safe'));
+      // A search that failed is not one that found nothing.
+      mkdirSync(join(orm, 'other/meta'), { recursive: true });
+      writeFileSync(join(orm, 'other/meta/_journal.json'), '{');
+      const failed = (await own.call('lint_sql', { sql: index, dialect: 'postgres' })).structuredContent;
+      expect(failed).toMatchObject({ verdict: 'unsafe', runBy: ['Prisma', 'Drizzle'], skipped: [expect.stringContaining('failed')] });
     } finally {
       own.process.kill();
       rmSync(orm, { recursive: true });

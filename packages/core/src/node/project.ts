@@ -1,5 +1,5 @@
 import { closeSync, constants, openSync, readdirSync, readSync, realpathSync, statSync, type Dirent } from 'node:fs';
-import { basename, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { notChecked } from '../engine.js';
 import type { SourceFile } from '../run.js';
 import type { Diagnostic, Dialect, LintResult, Runner } from '../types.js';
@@ -44,7 +44,9 @@ export interface ProjectScan {
   /** Tools whose schema or configuration is there. Their migrations may be missing. */
   traces: Set<MigrationTool>;
   /** Directories that nobody looked into, because they are links or cannot be read. */
-  unseen: { path: string; why: 'link' | 'unreadable' }[];
+  unseen: { path: string; why: 'link' | 'unreadable' | 'skipped' }[];
+  /** .sql files in or below the directory of a set that belong to no set. */
+  strays: string[];
 }
 
 /** Copies and foreign code. Directories that start with a dot are skipped as well. */
@@ -112,7 +114,8 @@ class Scanner {
 
 export function findMigrations(root: string, maxEntries = MAX_ENTRIES): ProjectScan {
   const scanner = new Scanner(maxEntries);
-  const scan: ProjectScan = { sets: [], traces: new Set(), unseen: [] };
+  const scan: ProjectScan = { sets: [], traces: new Set(), unseen: [], strays: [] };
+  const sqlFiles: string[] = [];
   const pending = [root];
   for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
     const entries = scanner.list(dir);
@@ -125,18 +128,31 @@ export function findMigrations(root: string, maxEntries = MAX_ENTRIES): ProjectS
       if (/^prisma\.config\.\w+$|\.prisma$/.test(e.name)) scan.traces.add('Prisma');
       if (/^drizzle[\w.-]*\.config\.\w+$/.test(e.name)) scan.traces.add('Drizzle');
     }
-    const set = recognize(dir, entries, scanner);
-    if (set) scan.sets.push(set);
+    const sets = recognize(dir, entries, scanner);
+    scan.sets.push(...sets);
+    for (const e of entries) if (/\.sql$/i.test(e.name) && !e.isDirectory()) sqlFiles.push(join(dir, e.name));
     // The search goes on below a set, or a stray file further up would hide the real migrations.
     for (const e of entries) {
-      if (e.name.startsWith('.') || SKIPPED.has(e.name)) continue;
       const path = join(dir, e.name);
+      if (e.name.startsWith('.') || SKIPPED.has(e.name)) {
+        // Elsewhere that is documented. Among migrations somebody may expect it to be read.
+        if (sets.length > 0 && e.isDirectory() && e.name !== '.git' && e.name !== 'node_modules') scan.unseen.push({ path, why: 'skipped' });
+        continue;
+      }
       if (e.isDirectory()) pending.push(path);
-      else if (e.isSymbolicLink() && !set?.files.some((f) => f.path === path) && leadsAway(path, root)) scan.unseen.push({ path, why: 'link' });
+      else if (e.isSymbolicLink() && !sets.some((s) => s.files.some((f) => f.path === path)) && leadsAway(path, root)) scan.unseen.push({ path, why: 'link' });
     }
   }
-  scan.sets.sort((a, b) => (a.directory < b.directory ? -1 : 1));
+  scan.sets.sort((a, b) => (a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0));
+  const known = new Set(scan.sets.flatMap((s) => s.files.map((f) => f.path)));
+  const directories = new Set(scan.sets.map((s) => s.directory));
+  scan.strays = sqlFiles.filter((path) => !known.has(path) && isBelow(path, directories)).sort();
   return scan;
+}
+
+function isBelow(path: string, directories: ReadonlySet<string>): boolean {
+  for (let dir = dirname(path), last = path; dir !== last; last = dir, dir = dirname(dir)) if (directories.has(dir)) return true;
+  return false;
 }
 
 /** A link to a directory that the search does not reach on its own path. */
@@ -150,39 +166,52 @@ function leadsAway(link: string, root: string): boolean {
   }
 }
 
-function recognize(directory: string, entries: Dirent[], scanner: Scanner): MigrationSet | undefined {
+/**
+ * All sets that fit. Two tools can share a directory, for example after a move from
+ * one to the other, and the files of the second must not disappear.
+ */
+function recognize(directory: string, entries: Dirent[], scanner: Scanner): MigrationSet[] {
+  const sets: MigrationSet[] = [];
   const has = (name: string): boolean => entries.some((e) => e.name === name && !e.isDirectory());
-  if (has('migration_lock.toml')) {
+  const locked = has('migration_lock.toml');
+  const ops = new Set<string>();
+  let snapshot: string | undefined;
+  let timestamped = 0;
+  for (const folder of entries) {
+    // Every tool names its folders so. Without this check the whole project would be listed twice.
+    if (!folder.isDirectory() || !/^\d+(?:T\d+)?_/.test(folder.name)) continue;
+    const names = new Set(scanner.list(join(directory, folder.name))?.map((e) => e.name));
+    if (names.has('migration.sql')) {
+      timestamped++;
+      if (names.has('snapshot.json')) snapshot ??= folder.name;
+    }
+    if (names.has('ops.json') && names.has('migration.json')) ops.add(folder.name);
+  }
+  const plain = entries.filter((e) => !ops.has(e.name));
+
+  if (locked) {
     const lock = readSqlText(join(directory, 'migration_lock.toml'), 100_000, NO_FOLLOW);
     const providers = new Set([...lock.matchAll(/^[ \t]*provider[ \t]*=[ \t]*["']([^"'\r\n]*)["']/gm)].map((m) => m[1]));
     // More than one means that a part of the file only looks like the setting.
-    return { tool: 'Prisma', directory, ...database(providers.size === 1 ? [...providers][0] : undefined), runner: 'prisma', files: inFolders(directory, entries, scanner, 'migration.sql') };
+    sets.push({ tool: 'Prisma', directory, ...database(providers.size === 1 ? [...providers][0] : undefined), runner: 'prisma', files: inFolders(directory, plain, scanner, 'migration.sql') });
   }
-
   if (entries.some((e) => e.name === 'meta' && e.isDirectory()) && scanner.list(join(directory, 'meta'))?.some((e) => e.name === '_journal.json')) {
     const journal = scanner.json(join(directory, 'meta', '_journal.json'));
-    return { tool: 'Drizzle', directory, ...database(field(journal, 'dialect')), runner: 'drizzle', files: fromJournal(directory, entries, journal) };
+    sets.push({ tool: 'Drizzle', directory, ...database(field(journal, 'dialect')), runner: 'drizzle', files: fromJournal(directory, entries, journal) });
   }
-
-  const folders = entries.filter((e) => e.isDirectory() && !e.name.startsWith('.') && !SKIPPED.has(e.name));
-  let timestamped = 0;
-  for (const folder of folders) {
-    // Every tool names its folders so. Without this check the whole project would be listed twice.
-    if (!/^\d+(?:T\d+)?_/.test(folder.name)) continue;
-    const names = new Set(scanner.list(join(directory, folder.name))?.map((e) => e.name));
-    if (names.has('snapshot.json') && names.has('migration.sql')) {
-      const files = inFolders(directory, entries, scanner, 'migration.sql');
-      return { tool: 'Drizzle', directory, ...database(snapshotDialect(join(directory, folder.name, 'snapshot.json'))), runner: 'drizzle', files };
-    }
-    if (names.has('ops.json') && names.has('migration.json')) {
-      const files = chained(inFolders(directory, entries, scanner, 'ops.json', 'ops'), scanner);
-      return { tool: 'Prisma', directory, ...opsDatabase(files, scanner), runner: 'prisma-8', files };
-    }
-    if (names.has('migration.sql')) timestamped++;
+  if (snapshot !== undefined) {
+    const files = inFolders(directory, plain, scanner, 'migration.sql');
+    sets.push({ tool: 'Drizzle', directory, ...database(snapshotDialect(join(directory, snapshot, 'snapshot.json'))), runner: 'drizzle', files });
+  }
+  if (ops.size > 0) {
+    // Next to another tool, a folder without ops.json is one of that tool.
+    const folders = locked || timestamped > 0 ? entries.filter((e) => ops.has(e.name)) : entries;
+    const files = chained(inFolders(directory, folders, scanner, 'ops.json', 'ops'), scanner);
+    sets.push({ tool: 'Prisma', directory, ...opsDatabase(files, scanner), runner: 'prisma-8', files });
   }
   // The lock file is easy to leave out of a repository. The database is then not known.
-  if (timestamped > 0) return { tool: 'Prisma', directory, runner: 'prisma', files: inFolders(directory, entries, scanner, 'migration.sql') };
-  return undefined;
+  if (!locked && snapshot === undefined && timestamped > 0) sets.push({ tool: 'Prisma', directory, runner: 'prisma', files: inFolders(directory, plain, scanner, 'migration.sql') });
+  return sets;
 }
 
 /** One folder per migration, each with a file of the given name. */
@@ -410,7 +439,15 @@ export function finishResult(result: LintResult, { lines, problems }: LoadedMigr
 export interface RunBy {
   tool: MigrationTool;
   runner: Runner;
+  /** The file is no migration of the tool, so it only may be the one that runs it. */
+  assumed?: true;
 }
+
+/** When the search failed, nobody knows which tool there is, so both count. */
+export const ANY_TOOL: readonly RunBy[] = [
+  { tool: 'Prisma', runner: 'prisma', assumed: true },
+  { tool: 'Drizzle', runner: 'drizzle', assumed: true },
+];
 
 /**
  * How the project runs SQL that is not checked as one of its migrations. A file
@@ -418,29 +455,44 @@ export interface RunBy {
  * of the project may be the one, so all of them count.
  */
 export function runsOf(scan: ProjectScan, dialect: Dialect, path?: string): RunBy[] {
-  if (dialect !== 'postgres') return [];
   const sets = scan.sets.filter((s) => s.unsupported === undefined && (s.dialect ?? dialect) === dialect);
   const own = path === undefined ? [] : sets.filter((s) => s.files.some((f) => f.path === path));
-  const runs = new Map((own.length > 0 ? own : sets).map((s) => [s.runner, { tool: s.tool, runner: s.runner }]));
-  return [...runs.values()];
+  const byRunner = (from: MigrationSet[], assumed: boolean): RunBy[] => [
+    ...new Map(from.map((s) => [s.runner, { tool: s.tool, runner: s.runner, ...(assumed ? { assumed: true as const } : {}) }])).values(),
+  ];
+  if (own.length > 0) return byRunner(own, false);
+  // MySQL commits after each DDL statement, whoever sends it.
+  return dialect === 'postgres' ? byRunner(sets, true) : [];
+}
+
+/** What the caller said about transactions, or a configuration that is meant for the whole project. */
+export type TransactionSetting = 'call' | 'configuration' | undefined;
+
+/** The configuration does not change how a tool runs its own migrations. What the call says wins over everything. */
+export function applicableRuns(runs: RunBy[], setting: TransactionSetting): RunBy[] {
+  if (setting === undefined) return runs;
+  return setting === 'call' ? [] : runs.filter((r) => !r.assumed);
 }
 
 const RANK: Record<LintResult['verdict'], number> = { safe: 0, acknowledged: 1, unchecked: 2, unsafe: 3 };
 
 /** Checks files once for each way to run them, and keeps the worst answer for each one. runs: for each file that is reported. */
 export async function lintAsRun(engine: Pick<EngineHost, 'lint'>, request: LintRequest, runs: RunBy[][]): Promise<LintResult[]> {
-  const runners = [...new Set(runs.flatMap((r) => r.map((x) => x.runner)))];
-  if (runners.length === 0) return engine.lint(request);
-  const plain = runs.some((r) => r.length === 0) ? await engine.lint(request) : [];
-  const linted = new Map<Runner, LintResult[]>();
-  for (const runner of runners) linted.set(runner, await engine.lint({ ...request, options: { ...request.options, runner } }));
+  const linted = new Map<string, LintResult[]>();
+  const key = (r: RunBy | undefined): string => (r ? `${r.runner} ${r.assumed ?? false}` : '');
+  const { singleTransaction: _, ...options } = request.options;
+  for (const run of runs.flatMap((r) => (r.length > 0 ? r : [undefined]))) {
+    if (linted.has(key(run))) continue;
+    linted.set(key(run), await engine.lint(run ? { ...request, options: { ...options, runner: run.runner, runnerAssumed: run.assumed ?? false } } : request));
+  }
   return runs.map((own, i) => {
-    const results = own.length === 0 ? [plain[i]!] : own.map((r) => linted.get(r.runner)![i]!);
+    const results = (own.length > 0 ? own : [undefined]).map((r) => linted.get(key(r))![i]!);
     return results.reduce((a, b) => (RANK[b.verdict] > RANK[a.verdict] ? b : a));
   });
 }
 
 const MAX_NOTES = 10;
+const WHY = { link: 'symbolic links are not followed', unreadable: 'it cannot be read', skipped: 'directories with such a name are left out' } as const;
 
 export interface Choice {
   sets: (MigrationSet & { dialect: Dialect })[];
@@ -449,11 +501,14 @@ export interface Choice {
 }
 
 /** Decides which sets are checked. Fails when that is none, because an empty check would look like a clean one. */
-export function chooseSets({ sets, traces, unseen }: ProjectScan, wanted: Dialect | undefined, show: (path: string) => string): Choice {
+export function chooseSets({ sets, traces, unseen, strays }: ProjectScan, wanted: Dialect | undefined, show: (path: string) => string): Choice {
   const found = sets.filter((s) => s.files.length > 0);
   const missed = [
-    ...unseen.slice(0, MAX_NOTES).map((u) => `${show(u.path)} was not searched: ${u.why === 'link' ? 'symbolic links are not followed' : 'it cannot be read'}.`),
+    ...unseen.slice(0, MAX_NOTES).map((u) => `${show(u.path)} was not searched: ${WHY[u.why]}.`),
     ...(unseen.length > MAX_NOTES ? [`${unseen.length - MAX_NOTES} more directories were not searched.`] : []),
+    ...(strays.length > 0
+      ? [`Not checked, because no tool runs them although they are among the migrations: ${strays.slice(0, MAX_NOTES).map(show).join(', ')}${strays.length > MAX_NOTES ? ` and ${strays.length - MAX_NOTES} more` : ''}.`]
+      : []),
   ];
   if (found.length === 0) {
     const tool = [...traces][0];

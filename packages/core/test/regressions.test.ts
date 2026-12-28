@@ -781,3 +781,83 @@ describe('a required column that MySQL refuses for a table with rows', () => {
     expect(diagnostics[0]!.safeRewriteGuide.template).toContain('ADD COLUMN d DATETIME(3) NULL, ALGORITHM=INSTANT;');
   });
 });
+
+/** Twice a marker hid SQL: first from Drizzle, then from everything else. So every way to write it is tried with every tool. */
+describe('the marker of Drizzle never hides SQL from the tool that runs it', () => {
+  const MARKER = '--> statement-breakpoint';
+  const TOOLS: Partial<LintOptions>[] = [{}, { runner: 'prisma' }, { runner: 'prisma-8' }, { runner: 'drizzle' }, { runner: 'prisma', runnerAssumed: true }, { runner: 'drizzle', runnerAssumed: true }];
+  // What opens something, and what closes it further down.
+  const OPENERS: [string, string][] = [['', ''], ['/*', '*/'], ['/*!', '*/'], ["'", "'"], ["SELECT '", "';"], ['"', '"'], ['`', '`'], ['SELECT $x$', '$x$;'], ['SELECT (', ');'], ['SELECT 1 +', '2;'], ['DELIMITER //', '//'], ['COPY t FROM stdin;', '\\.'], ['-- lock-lint-ignore sql/data-loss: x', '']];
+  const DROP = 'DROP TABLE users;';
+
+  for (const dialect of ['postgres', 'mysql'] as const) {
+    for (const tool of TOOLS) {
+      const splits = tool.runner === 'drizzle' && !tool.runnerAssumed;
+      it(`${dialect}, ${JSON.stringify(tool)}`, () => {
+        const verdict = (sql: string): string => lint(sql, { dialect, version: dialect === 'mysql' ? '8.0.36' : '16', ...tool }).verdict;
+        for (const lead of ['', '-- x ', '--\t', ...(dialect === 'mysql' ? ['# x '] : [])]) {
+          for (const before of ['', 'SELECT 1; ', 'SELECT 1 ']) {
+            // Behind the marker: Drizzle runs it. For the others it is a comment, and not knowing the tool is no reason for "safe".
+            if (splits || tool.runner === undefined || tool.runnerAssumed) expect(verdict(`${before}${lead}${MARKER} ${DROP}`), `${before}${lead}`).not.toBe('safe');
+            if (splits) continue;
+            // On the next line: everything but Drizzle runs it, whatever stands behind the marker.
+            for (const [open, close] of OPENERS) {
+              const sql = `${before}${lead}${MARKER} ${open}\n${DROP}\n-- ${close}\n${close.startsWith('*') ? '' : 'SELECT 1;'}`;
+              expect(verdict(sql), sql).not.toBe('safe');
+            }
+          }
+        }
+      });
+    }
+  }
+
+  it('what Drizzle writes itself needs no tool to be known', () => {
+    for (const tool of TOOLS.filter((t) => t.runner === undefined || t.runnerAssumed)) {
+      const found = lint(`SELECT 1;${MARKER}\nSELECT 2;\n${MARKER}\r\nSELECT 3;`, { dialect: 'postgres', version: '16', ...tool });
+      expect(found).toMatchObject({ verdict: 'safe', statements: 3 });
+    }
+  });
+});
+
+describe('pg/missing-lock-timeout is a switch with a limit', () => {
+  const ADD = 'ALTER TABLE t ADD COLUMN a int;';
+  const check = (sql: string, setting?: unknown, more: Partial<LintOptions> = {}) =>
+    lint(sql, { dialect: 'postgres', version: '16', ...(setting === undefined ? {} : { rules: { 'pg/missing-lock-timeout': setting as 'error' } }), ...more });
+  const on = (maxTimeout?: unknown): unknown => ['error', ...(maxTimeout === undefined ? [] : [{ maxTimeout }])];
+
+  it('off: a hint that does not change the verdict', () => {
+    for (const sql of [ADD, `SET lock_timeout = 0; ${ADD}`, `SET lock_timeout = '1h'; ${ADD}`]) {
+      const { verdict, diagnostics } = check(sql);
+      expect(verdict, sql).toBe('safe');
+      expect(diagnostics.map((d) => `${d.ruleId} ${d.severity}`), sql).toEqual(['pg/missing-lock-timeout info']);
+    }
+  });
+  it('on: missing, switched off or above the limit is unsafe', () => {
+    const verdict = (value: string, limit?: unknown): string => check(`SET lock_timeout = ${value}; ${ADD}`, on(limit)).verdict;
+    expect(check(ADD, on()).verdict).toBe('unsafe');
+    expect(check(ADD, 'warning').verdict).toBe('unsafe');
+    // 10 seconds unless the configuration says something else.
+    expect(['0', "'0.1ms'", "'10s'", '10000', '10001', "'11s'", "'1min'"].map((v) => verdict(v))).toEqual(['unsafe', 'unsafe', 'safe', 'safe', 'unsafe', 'unsafe', 'unsafe']);
+    for (const limit of ['500ms', 500, '0.5s']) expect([verdict('500', limit), verdict('501', limit)], String(limit)).toEqual(['safe', 'unsafe']);
+    expect(verdict("'1h'", '2h')).toBe('safe');
+  });
+  it('SET LOCAL wins over SET until the transaction ends', () => {
+    const verdict = (sql: string): string => check(sql, on('5s')).verdict;
+    expect(verdict(`SET lock_timeout = '1s'; BEGIN; SET LOCAL lock_timeout = 0; ${ADD} COMMIT;`)).toBe('unsafe');
+    expect(verdict(`BEGIN; SET LOCAL lock_timeout = '1s'; ${ADD} COMMIT;`)).toBe('safe');
+    expect(verdict(`BEGIN; SET LOCAL lock_timeout = '1s'; COMMIT; ${ADD}`)).toBe('unsafe');
+    expect(verdict(`SET lock_timeout = '1s'; BEGIN; SET LOCAL lock_timeout = 0; COMMIT; ${ADD}`)).toBe('safe');
+    expect(verdict(`BEGIN; SET LOCAL lock_timeout = '1s'; SET lock_timeout = '1h'; ${ADD} COMMIT;`)).toBe('unsafe');
+  });
+  it('suggested sql respects the limit', () => {
+    for (const sql of [ADD, 'ALTER TABLE t ALTER b SET NOT NULL;', 'ALTER TABLE t ADD CHECK (b > 0);', 'ALTER TABLE t ADD z uuid DEFAULT gen_random_uuid();']) {
+      for (const d of check(sql, on('1s')).diagnostics.filter((x) => x.safeRewriteGuide.sql)) {
+        expect(check(`${d.safeRewriteGuide.sql}\n${ADD}`, on('1s')).diagnostics.map((x) => x.ruleId), d.safeRewriteGuide.sql).not.toContain('pg/missing-lock-timeout');
+      }
+    }
+  });
+  it('a wrong limit is refused instead of loosening the check', () => {
+    for (const bad of ['0', 0, -1, 'soon', '', null, true, ['5s'], '99999d']) expect(() => check(ADD, on(bad)), String(bad)).toThrow('maxTimeout');
+    expect(() => check(ADD, ['error', { maxTimout: '5s' }])).toThrow('maxTimeout');
+  });
+});

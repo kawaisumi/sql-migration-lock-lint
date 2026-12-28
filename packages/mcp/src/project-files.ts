@@ -2,6 +2,7 @@ import { constants, lstatSync, realpathSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Dialect } from 'sql-migration-lock-lint-core';
 import {
+  ANY_TOOL,
   chooseSets,
   CONFIG_NAME,
   findMigrations,
@@ -81,9 +82,15 @@ export class Project {
   }
 
   /** The tools of the project that run SQL in a transaction of their own. name: of a file, as in the results. */
-  runsOf(dialect: Dialect, names: (string | undefined)[]): RunBy[][] {
-    const scan = this.scan();
-    return names.map((name) => (scan ? runsOf(scan, dialect, name === undefined ? undefined : join(this.base, name)) : []));
+  runsOf(dialect: Dialect, names: (string | undefined)[]): { runs: RunBy[][]; failure?: string } {
+    let scan: ProjectScan;
+    try {
+      scan = findMigrations(this.base);
+    } catch (e) {
+      if (!(e instanceof LintFailure)) throw e;
+      return { runs: names.map(() => (dialect === 'postgres' ? [...ANY_TOOL] : [])), failure: e.message };
+    }
+    return { runs: names.map((name) => runsOf(scan, dialect, name === undefined ? undefined : join(this.base, name))) };
   }
 
   /** The migrations of Prisma and Drizzle in the project, or those of them that path covers. Undefined when it covers none. */
@@ -97,7 +104,7 @@ export class Project {
       const project = this.scan();
       const sets = project?.sets.filter((s) => s.files.some((f) => covers(f.path))) ?? [];
       if (sets.length > 0) {
-        scan = { sets, traces: new Set(), unseen: [] };
+        scan = { sets, traces: new Set(), unseen: [], strays: [] };
         paths = new Set(sets.flatMap((s) => s.files.map((f) => f.path).filter(covers)));
         // All of it was asked for, so that last can choose.
         if (sets.every((s) => s.files.every((f) => covers(f.path)))) paths = undefined;

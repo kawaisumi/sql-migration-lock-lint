@@ -79,7 +79,7 @@ export interface LintResult {
   version: string;
   statements: number;
   /**
-   * safe: every statement was checked. Nothing blocks for long, fails or deletes data.
+   * safe: every statement was checked. Nothing blocks for long, fails or deletes data. A missing lock_timeout is a hint unless the configuration raises it.
    * acknowledged: nothing is left to fix, but the SQL accepts an effect that a
    * person has to know about, with a clause or an ignore comment.
    * unchecked: nothing was found, but a part of the file has no rule.
@@ -109,6 +109,8 @@ export interface LintOptions {
   singleTransaction?: boolean;
   /** The tool that runs the file, when it is known. PostgreSQL only. singleTransaction wins over what it implies. */
   runner?: Runner;
+  /** The file is not a migration of runner, which is only likely to run it. */
+  runnerAssumed?: boolean;
   /** Values for ${name}, as Flyway and Liquibase use it. */
   placeholders?: Record<string, string>;
   /** The file undoes another one, so deleting and renaming is its purpose. */
@@ -315,7 +317,8 @@ export type SessionEffect =
   /** USE, or a new search_path. Undefined: back to the default. */
   /** byRole: only matters while "$user" is part of the search_path. */
   | { effect: 'schema'; name: string | undefined; local: boolean; byRole?: boolean }
-  | { effect: 'lock_timeout'; enabled: boolean; local: boolean }
+  /** ms: undefined when there is no timeout, or none that can be read. */
+  | { effect: 'lock_timeout'; ms: number | undefined; local: boolean }
   | { effect: 'foreign_key_checks'; enabled: boolean }
   /** DISCARD TEMP or ALL. */
   | { effect: 'discard'; all: boolean }

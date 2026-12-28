@@ -1,3 +1,4 @@
+import { timeoutMs } from '../lock-timeout.js';
 import { loadModule, parsePlPgSQLSync, parseSync } from 'libpg-query';
 import { displayName, namePart } from '../sql-text.js';
 import type { ColumnType, IndexDef, PgLock, SourceRange, Statement } from '../types.js';
@@ -550,7 +551,7 @@ function collectDdl(root: AstNode, ctx: Ctx): void {
     const local = Boolean(set.is_local);
     const args = Array.isArray(set.args) ? set.args : [];
     if (set.kind === 'VAR_RESET_ALL') {
-      session.push({ effect: 'lock_timeout', enabled: false, local: false }, { effect: 'schema', name: undefined, local: false });
+      session.push({ effect: 'lock_timeout', ms: undefined, local: false }, { effect: 'schema', name: undefined, local: false });
     } else collectSetting(String(set.name), set.kind === 'VAR_SET_VALUE' ? (args.length > 1 ? args.map((a) => constant(a) ?? '').join(',') : (constant(args[0]) ?? null)) : undefined, local, ctx);
     return;
   }
@@ -691,7 +692,7 @@ const QUOTING_SETTINGS: Record<string, RegExp> = {
 function collectSetting(name: string, value: string | null | undefined, local: boolean, ctx: Ctx): void {
   const { session, unanalyzed } = ctx.stmt;
   const setting = name.toLowerCase();
-  if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', enabled: isUsefulTimeout(value), local });
+  if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', ms: timeoutMs(value), local });
   else if (setting === 'search_path') {
     // New tables go to the first schema of the list.
     if (value === null) return void session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local });
@@ -771,19 +772,6 @@ function constant(node: unknown): string | undefined {
   if (isNode(c.ival)) return String(c.ival.ival ?? 0);
   if (isNode(c.fval)) return String(c.fval.fval);
   return undefined;
-}
-
-const TIMEOUT_UNITS: Record<string, number> = { us: 0.001, ms: 1, s: 1000, min: 60_000, h: 3_600_000, d: 86_400_000 };
-
-/** A queue that is this long already is an outage. */
-const MAX_TIMEOUT = 600_000;
-
-/** The server rounds to whole milliseconds, and 0 means no timeout. */
-function isUsefulTimeout(value: string | null | undefined): boolean {
-  const m = /^\s*(\d+(?:\.\d*)?|\.\d+)\s*(us|ms|s|min|h|d)?\s*$/.exec(value ?? '');
-  if (!m) return false;
-  const ms = Math.round(Number(m[1]) * TIMEOUT_UNITS[m[2] ?? 'ms']!);
-  return ms >= 1 && ms <= MAX_TIMEOUT;
 }
 
 const CONSTRAINT_KINDS = {

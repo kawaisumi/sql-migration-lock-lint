@@ -1,10 +1,11 @@
+import { DEFAULT_MAX_LOCK_TIMEOUT, formatTimeout, setLockTimeout } from '../lock-timeout.js';
 import type { ColumnType, DdlOp, LockImpact, SafeRewriteGuide, SourceRange, Statement, Runner } from '../types.js';
 import { article, displayName, HIDDEN_STATEMENT, quoteName, RUN_SQL, renderTokens, renderType, tokensIn } from '../sql-text.js';
 import type { Finding, Rule, RuleContext } from './types.js';
 
 const EXPLICIT_LOCKING = 'https://www.postgresql.org/docs/current/explicit-locking.html';
 const ALTER_DOC = 'https://www.postgresql.org/docs/current/sql-altertable.html';
-const TIMEOUT = "SET lock_timeout = '5s';";
+const TIMEOUT = setLockTimeout(DEFAULT_MAX_LOCK_TIMEOUT);
 
 const q = (name: string): string => quoteName(name, 'postgres');
 /** <table>_<column>_<suffix>, within the 63 bytes that PostgreSQL keeps. */
@@ -35,7 +36,7 @@ function constraintSql(op: AddConstraint, stmt: Statement, ctx: RuleContext, wor
   );
   if (type && !hasCollation(stmt) && !type.hasDefault && !type.notNull && !type.generated && !type.autoIncrement && !others) {
     const add = `ALTER TABLE ${q(op.table)} ADD COLUMN ${q(op.inlineColumn)} ${renderType(type, 'postgres')};`;
-    return { steps: ['Run the statements in sql, each in its own transaction.'], sql: [TIMEOUT, add, ...before.filter((l) => l !== TIMEOUT), ...after].join('\n') };
+    return { steps: ['Run the statements in sql, each in its own transaction.'], sql: [setLockTimeout(ctx.lockTimeoutLimit), add, ...before.filter((l) => l !== setLockTimeout(ctx.lockTimeoutLimit)), ...after].join('\n') };
   }
   return { steps: [`First add ${q(op.inlineColumn)} without ${word}, in its own statement.`, `Then run, each in its own transaction: ${sql.replaceAll('\n', ' ')}`] };
 }
@@ -222,7 +223,7 @@ function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transaction
           `Then replace the old key in one statement: ALTER TABLE ${table} DROP CONSTRAINT <old key>, ADD CONSTRAINT <new index> PRIMARY KEY USING INDEX <new index>;`,
         ],
       }
-    : constraintSql(op, stmt, ctx, word, [build], [TIMEOUT, attach]);
+    : constraintSql(op, stmt, ctx, word, [build], [setLockTimeout(ctx.lockTimeoutLimit), attach]);
   return finding({
     summary: 'Build the unique index with CONCURRENTLY, then attach it. The second step only takes a short lock.',
     steps: [
@@ -242,13 +243,13 @@ function blockingIndex(op: DdlOp, stmt: Statement, ctx: RuleContext, transaction
 export const missingLockTimeout: Rule = {
   id: 'pg/missing-lock-timeout',
   dialects: ['postgres'],
-  severity: 'warning',
+  severity: 'info',
   migrationOnly: true,
   docs: {
     postgres: {
       title: 'Blocking DDL without lock_timeout can take the application down',
       why: 'A statement that waits for ACCESS EXCLUSIVE blocks every query that arrives after it, even plain SELECTs. One long-running transaction is then enough to exhaust the connection pool. With lock_timeout the migration gives up and can be retried.',
-      versionNotes: ['Applies to every supported release.', 'SET LOCAL only works inside a transaction block. Without BEGIN in the file it is reported as info, because the migration tool may open one.', 'lock_timeout = 0 disables the timeout.'],
+      versionNotes: ['Applies to every supported release.', 'SET LOCAL only works inside a transaction block. Without BEGIN in the file it is reported, because the migration tool may not open one.', 'lock_timeout = 0 disables the timeout.', 'A hint by default. Teams with large, busy tables can raise it to "warning" or "error" in .locklintrc.json, and lower the longest timeout that is accepted (10s): "pg/missing-lock-timeout": ["error", { "maxTimeout": "5s" }].'],
       unsafe: 'ALTER TABLE users ADD COLUMN nickname text;',
       safe: `${TIMEOUT}\nALTER TABLE users ADD COLUMN nickname text;`,
       references: ['https://www.postgresql.org/docs/current/runtime-config-client.html#GUC-LOCK-TIMEOUT', EXPLICIT_LOCKING],
@@ -270,25 +271,24 @@ export const missingLockTimeout: Rule = {
       {
         offset: stmt.offset,
         table: first.table,
-        ...(maybe ? { severity: 'info' as const } : {}),
         message: maybe
           ? 'SET LOCAL lock_timeout has no effect unless the migration tool opens a transaction.'
-          : `${first.what} on ${displayName(first.table)} waits for ${article(first.lock)} lock without lock_timeout.`,
+          : `${first.what} on ${displayName(first.table)} waits for ${article(first.lock)} lock without a lock_timeout of at most ${formatTimeout(ctx.lockTimeoutLimit)}.`,
         reason: `${maybe ? 'This file has no BEGIN. Outside of a transaction PostgreSQL ignores SET LOCAL. ' : ''}While it waits, every later ${exclusive ? 'query' : 'write'} on the table queues behind it. Later statements in this file have the same problem and need no separate fix.`,
         lockImpact: {
           level: first.lock === 'ACCESS EXCLUSIVE' ? 'ACCESS EXCLUSIVE' : 'SHARE ROW EXCLUSIVE',
           blocksReads: exclusive,
           blocksWrites: true,
           tableRewrite: 'possible',
-          summary: `${first.lock} lock. Without a timeout, the wait for it is unbounded.`,
+          summary: `${first.lock} lock. Without a timeout, the wait for it is unbounded. The change itself can be quick.`,
         },
         safeRewriteGuide: {
           summary: 'Set lock_timeout before the first blocking statement and retry the migration when it times out.',
           steps: [
-            `Put ${TIMEOUT} at the top of the file (SET LOCAL when the file opens its own transaction).`,
+            `Put ${setLockTimeout(ctx.lockTimeoutLimit)} at the top of the file (SET LOCAL when the file opens its own transaction).`,
             'Retry with a pause after "canceling statement due to lock timeout".',
           ],
-          sql: TIMEOUT,
+          sql: setLockTimeout(ctx.lockTimeoutLimit),
         },
       },
     ];
@@ -349,7 +349,7 @@ export const notNullWithoutNotValid: Rule = {
               `If the CHECK was validated in a migration outside this run, add: -- lock-lint-ignore pg/not-null-without-not-valid: validated in <migration>`,
             ],
             sql: [
-              TIMEOUT,
+              setLockTimeout(ctx.lockTimeoutLimit),
               `ALTER TABLE ${table} ADD CONSTRAINT ${name} CHECK (${column} IS NOT NULL) NOT VALID;`,
               `ALTER TABLE ${table} VALIDATE CONSTRAINT ${name};`,
               `ALTER TABLE ${table} ALTER COLUMN ${column} SET NOT NULL;`,
@@ -480,7 +480,7 @@ function expandContract(op: Extract<DdlOp, { op: 'change_type' }>, ctx: RuleCont
       `Drop ${old} in a later migration, once nothing reads it.`,
     ],
     template: [
-      TIMEOUT,
+      setLockTimeout(ctx.lockTimeoutLimit),
       `ALTER TABLE ${table} ADD COLUMN ${fresh} ${type};`,
       `CREATE FUNCTION ${sync}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.${fresh} := NEW.${column}; RETURN NEW; END $$;`,
       `CREATE TRIGGER ${sync} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${sync}();`,
@@ -562,14 +562,14 @@ export const tableRewrite: Rule = {
           message: `${added ?? op.what} ${added ? `with ${op.kind === 'domain' ? 'a constrained domain' : op.what} ` : ''}${unknown ? 'can rewrite' : 'rewrites'} ${target} while blocking all access.`,
           reason: cause,
           lockImpact: unknown ? { ...REWRITE, tableRewrite: 'possible' } : REWRITE,
-          safeRewriteGuide: rewriteGuide(op, stmt),
+          safeRewriteGuide: rewriteGuide(op, stmt, ctx),
         },
       ];
     });
   },
 };
 
-function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
+function rewriteGuide(op: Rewrite, stmt: Statement, ctx: RuleContext): SafeRewriteGuide {
   const table = q(op.table);
   const column = q(op.column ?? '');
   const backfill = [
@@ -591,7 +591,7 @@ function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
             ? ['If the function is STABLE or IMMUTABLE, keep the statement and add: -- lock-lint-ignore pg/table-rewrite: <function> is stable']
             : []),
         ],
-        ...(value ? { sql: [TIMEOUT, add(type), `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT ${value};`].join('\n') } : {}),
+        ...(value ? { sql: [setLockTimeout(ctx.lockTimeoutLimit), add(type), `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT ${value};`].join('\n') } : {}),
       };
     }
     case 'sequence': {
@@ -601,7 +601,7 @@ function rewriteGuide(op: Rewrite, stmt: Statement): SafeRewriteGuide {
         summary: 'Add a plain integer column, attach a sequence for new rows, then number the old rows in batches.',
         steps: [RUN_SQL, ...backfill],
         sql: [
-          TIMEOUT,
+          setLockTimeout(ctx.lockTimeoutLimit),
           add(integer),
           `CREATE SEQUENCE ${sequence} OWNED BY ${table}.${column};`,
           `ALTER TABLE ${table} ALTER COLUMN ${column} SET DEFAULT nextval('${sequence.replaceAll("'", "''")}');`,
@@ -679,7 +679,7 @@ export const constraintWithoutNotValid: Rule = {
       const definition = written && (foreign && op.inlineColumn !== undefined ? `FOREIGN KEY (${q(op.inlineColumn)}) ${written}` : written);
       const validate = `ALTER TABLE ${table} VALIDATE CONSTRAINT ${name};`;
       const guide = definition
-        ? constraintSql(op, stmt, ctx, word, [TIMEOUT, `ALTER TABLE ${table} ADD CONSTRAINT ${name} ${definition} NOT VALID;`], [validate])
+        ? constraintSql(op, stmt, ctx, word, [setLockTimeout(ctx.lockTimeoutLimit), `ALTER TABLE ${table} ADD CONSTRAINT ${name} ${definition} NOT VALID;`], [validate])
         : {
             steps: [
               ...(op.inlineColumn !== undefined ? [`First add ${q(op.inlineColumn)} without ${word}, in its own statement.`] : []),
