@@ -301,6 +301,7 @@ The comment covers one statement: the one on its line, or the next one. `lock-li
 ## Limits
 
 - This tool checks ordinary migrations. It is no barrier against SQL that somebody wrote to deceive it: without a connection to the database no linter can guarantee that. Review SQL from people you do not trust by hand, and run it with a role that may do little.
+- The answers assume that a file stops at the first error, as migration tools do. `psql` goes on, so a `CREATE TABLE` that fails because the table exists does not protect it from the statements after it. Run files by hand with `psql -v ON_ERROR_STOP=1`.
 - Whether existing or new rows satisfy a new constraint is not known. `CHECK ... NOT VALID` also stops writes that violate it.
 - Only the SQL text is analyzed. Table sizes are not visible, and existing indexes, column types or options such as `ROW_FORMAT=COMPRESSED` only when the migration that created them is part of the run.
 - SQL inside application code, and the bodies of functions, procedures and triggers, are not checked. Static SQL in PostgreSQL `DO` blocks is checked.
