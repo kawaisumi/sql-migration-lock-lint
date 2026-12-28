@@ -82,3 +82,5 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - The same SQL gets the same answer through every command and tool. How the project runs it counts for `lint_sql` and `lint` too, not only for migrations that were found (`runsOf`).
 - "It does not lock" is not "it works": a required column without a default fails on every table with rows. Ask for each statement whether the server accepts it when the table has rows, and run it in `verify/` on such a table.
 - An example that people copy must work for both databases as it is. No server version belongs in it.
+- `list.map(show)` hands over the index as a second argument, and `displayPath` of the CLI took it as a directory. Write `map((x) => f(x))` for a function that was passed in, and test each message through the built CLI, not only the core.
+- A setting counts only where it certainly runs: `SET` or a plain `SELECT set_config(...)` with constants. Below `EXPLAIN`, `WITH`, `WHERE`, `CASE` or in `DO` it counts as not known.

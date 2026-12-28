@@ -849,6 +849,29 @@ describe('pg/missing-lock-timeout is a switch with a limit', () => {
     expect(verdict(`SET lock_timeout = '1s'; BEGIN; SET LOCAL lock_timeout = 0; COMMIT; ${ADD}`)).toBe('safe');
     expect(verdict(`BEGIN; SET LOCAL lock_timeout = '1s'; SET lock_timeout = '1h'; ${ADD} COMMIT;`)).toBe('unsafe');
   });
+  it('a timeout counts only where it certainly runs', () => {
+    const verdict = (sql: string): string => check(`${sql}; ${ADD}`, on('5s')).verdict;
+    const CALL = "set_config('lock_timeout', '3s', false)";
+    expect(verdict(`SELECT ${CALL}`)).toBe('safe');
+    expect(verdict(`SELECT pg_catalog.${CALL}, 1`)).toBe('safe');
+    for (const sql of [
+      `EXPLAIN SELECT ${CALL}`,
+      `PREPARE p AS SELECT ${CALL}`,
+      `SELECT ${CALL} WHERE false`,
+      `SELECT ${CALL} FROM u`,
+      `SELECT ${CALL} LIMIT 0`,
+      `WITH x AS (SELECT ${CALL}) SELECT 1`,
+      `SELECT CASE WHEN false THEN ${CALL} END`,
+      `SELECT coalesce('x', ${CALL})`,
+      `DO $$ BEGIN IF false THEN PERFORM ${CALL}; END IF; END $$`,
+      `DO $$ BEGIN IF false THEN SET lock_timeout = '3s'; END IF; END $$`,
+      "SELECT set_config('lock_timeout', '3s', 1 = 1)",
+    ]) expect(verdict(sql), sql).toBe('unsafe');
+    // The same goes for the schema: what may not run does not bring back the default.
+    const back = "SET search_path = other; EXPLAIN SELECT set_config('search_path', 'public', false); CREATE TABLE users (id int); RESET search_path; DROP TABLE users;";
+    expect(check(back).verdict).toBe('unsafe');
+    for (const sql of ['DO $$ BEGIN SET search_path = evil, pg_catalog; END $$;', "SELECT set_config('search_path', 'evil, pg_catalog', false) FROM u;"]) expect(check(sql).verdict, sql).toBe('unchecked');
+  });
   it('suggested sql respects the limit', () => {
     for (const sql of [ADD, 'ALTER TABLE t ALTER b SET NOT NULL;', 'ALTER TABLE t ADD CHECK (b > 0);', 'ALTER TABLE t ADD z uuid DEFAULT gen_random_uuid();']) {
       for (const d of check(sql, on('1s')).diagnostics.filter((x) => x.safeRewriteGuide.sql)) {

@@ -175,6 +175,7 @@ function recognize(directory: string, entries: Dirent[], scanner: Scanner): Migr
   const has = (name: string): boolean => entries.some((e) => e.name === name && !e.isDirectory());
   const locked = has('migration_lock.toml');
   const ops = new Set<string>();
+  const opsOnly = new Set<string>();
   let snapshot: string | undefined;
   let timestamped = 0;
   for (const folder of entries) {
@@ -185,9 +186,13 @@ function recognize(directory: string, entries: Dirent[], scanner: Scanner): Migr
       timestamped++;
       if (names.has('snapshot.json')) snapshot ??= folder.name;
     }
-    if (names.has('ops.json') && names.has('migration.json')) ops.add(folder.name);
+    if (names.has('ops.json') && names.has('migration.json')) {
+      ops.add(folder.name);
+      // With a migration.sql next to it, the folder is one of the other tools as well.
+      if (!names.has('migration.sql')) opsOnly.add(folder.name);
+    }
   }
-  const plain = entries.filter((e) => !ops.has(e.name));
+  const plain = entries.filter((e) => !opsOnly.has(e.name));
 
   if (locked) {
     const lock = readSqlText(join(directory, 'migration_lock.toml'), 100_000, NO_FOLLOW);
@@ -507,7 +512,7 @@ export function chooseSets({ sets, traces, unseen, strays }: ProjectScan, wanted
     ...unseen.slice(0, MAX_NOTES).map((u) => `${show(u.path)} was not searched: ${WHY[u.why]}.`),
     ...(unseen.length > MAX_NOTES ? [`${unseen.length - MAX_NOTES} more directories were not searched.`] : []),
     ...(strays.length > 0
-      ? [`Not checked, because no tool runs them although they are among the migrations: ${strays.slice(0, MAX_NOTES).map(show).join(', ')}${strays.length > MAX_NOTES ? ` and ${strays.length - MAX_NOTES} more` : ''}.`]
+      ? [`Not checked, because no tool runs them although they are among the migrations: ${strays.slice(0, MAX_NOTES).map((p) => show(p)).join(', ')}${strays.length > MAX_NOTES ? ` and ${strays.length - MAX_NOTES} more` : ''}.`]
       : []),
   ];
   if (found.length === 0) {

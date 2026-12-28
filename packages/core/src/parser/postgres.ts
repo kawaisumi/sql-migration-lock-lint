@@ -663,8 +663,10 @@ function collectCalls(root: AstNode, ctx: Ctx): void {
       const args = Array.isArray(call.args) ? call.args : [];
       const setting = constant(args[0]);
       const isLocal = isNode(args[2]) && isNode(args[2].A_Const) ? args[2].A_Const.boolval : undefined;
+      const runs = isPlainCall(root, call) && isNode(isLocal);
       if (setting === undefined) stmt.unanalyzed.push({ offset: ctx.base, reason: UNKNOWN_SETTING });
-      else collectSetting(setting, constant(args[1]) ?? null, isNode(isLocal) && isLocal.boolval === true, ctx);
+      else if (runs) collectSetting(setting, constant(args[1]) ?? null, isLocal.boolval === true, ctx);
+      else collectSetting(setting, constant(args[1]) ?? null, false, ctx, false);
       return;
     }
     const full = names.map(namePart).join('.');
@@ -688,8 +690,25 @@ const QUOTING_SETTINGS: Record<string, RegExp> = {
   client_encoding: /^(utf-?8|unicode|sql_ascii|latin-?\d+|iso[-_]?8859[-_]\d+|win(dows-?)?125\d|win866|win874|koi8-?[ru]?|euc[-_](cn|jp|jis_2004|kr|tw))$/i,
 };
 
+const HIDES_BUILTINS = 'A search_path that hides built-in functions';
+const hidesBuiltins = (name: string, value: string | null | undefined): boolean => /^search_path$/i.test(name) && /,\s*"?pg_catalog"?\s*(,|$)/i.test(value ?? '');
+
+/** SELECT f(...) and nothing else. Below EXPLAIN, WITH, CASE or WHERE a call may never run. */
+function isPlainCall(root: AstNode, call: AstNode): boolean {
+  const select = root.SelectStmt;
+  if (!isNode(select) || select.op !== 'SETOP_NONE' || !Object.keys(select).every((k) => /^(?:targetList|limitOption|op)$/.test(k))) return false;
+  return Array.isArray(select.targetList) && select.targetList.some((t) => isNode(t) && isNode(t.ResTarget) && isNode(t.ResTarget.val) && t.ResTarget.val.FuncCall === call);
+}
+
 /** value: undefined for RESET, DEFAULT, null for anything that is not a constant. */
-function collectSetting(name: string, value: string | null | undefined, local: boolean, ctx: Ctx): void {
+function collectSetting(name: string, value: string | null | undefined, local: boolean, ctx: Ctx, runs = true): void {
+  if (!runs || ctx.insideBlock) {
+    // It may run or not, so both count: what it does, and that nothing is known afterwards.
+    if (/^(?:lock_timeout|search_path)$/i.test(name)) {
+      if (hidesBuiltins(name, value)) ctx.stmt.unchecked.push({ offset: ctx.base, what: HIDES_BUILTINS });
+      [value, local] = [null, false];
+    }
+  }
   const { session, unanalyzed } = ctx.stmt;
   const setting = name.toLowerCase();
   if (setting === 'lock_timeout') session.push({ effect: 'lock_timeout', ms: timeoutMs(value), local });
@@ -697,7 +716,7 @@ function collectSetting(name: string, value: string | null | undefined, local: b
     // New tables go to the first schema of the list.
     if (value === null) return void session.push({ effect: 'schema', name: UNKNOWN_SCHEMA, local });
     // Otherwise pg_catalog comes first on its own.
-    if (/,\s*"?pg_catalog"?\s*(,|$)/i.test(value ?? '')) ctx.stmt.unchecked.push({ offset: ctx.base, what: 'A search_path that hides built-in functions' });
+    if (hidesBuiltins(setting, value)) ctx.stmt.unchecked.push({ offset: ctx.base, what: HIDES_BUILTINS });
     const first = (value ?? 'public').split(',')[0]!.trim().replace(/^"(.*)"$/, '$1');
     session.push({ effect: 'schema', name: first === 'public' || first === '$user' ? undefined : namePart(first), local });
   } else if (setting === 'session_replication_role') {

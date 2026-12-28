@@ -422,6 +422,26 @@ describe('check: Prisma and Drizzle without any path', () => {
     expect(run([]).status).toBe(2);
   });
 
+  it('files of other tools and stray files among the migrations are named, and the rest is checked', () => {
+    copy('prisma-6-postgresql');
+    const names = Array.from({ length: 12 }, (_, i) => `prisma/migrations/20261227151442_init/${String(i).padStart(2, '0')}.sql`);
+    for (const name of names) file(name, 'DROP TABLE users;');
+    file('prisma/migrations/seed.sql', 'SELECT 1;');
+    file('changed.txt', `${names[0]}\nprisma/migrations/20261228000000_change/migration.sql\n`);
+    for (const args of [[], ['--last', '1'], ['--only', 'changed.txt']]) {
+      const r = run(args);
+      expect(r.status, args.join(' ')).toBe(1);
+      expect(r.stderr).toContain(`among the migrations: ${names[0]}, `);
+      expect(r.stderr).toContain(' and 3 more.');
+      expect(r.stdout).toContain('Verdict: unsafe');
+    }
+    // A folder of Prisma 6 does not become one of Prisma 8 because of files that lie next to its SQL.
+    file('prisma/migrations/20270101000000_x/migration.sql', 'DROP TABLE users;');
+    file('prisma/migrations/20270101000000_x/ops.json', '[]');
+    file('prisma/migrations/20270101000000_x/migration.json', '{}');
+    expect(run([]).stdout).toContain('20270101000000_x/migration.sql:1:1');
+  });
+
   it('a file that one tool runs is not judged by the rules of the other', () => {
     copy('prisma-6-postgresql', 'a');
     copy('drizzle-postgresql', 'b');

@@ -314,6 +314,11 @@ describe('no migration file disappears', () => {
       file('m/20260103T0000_d/ops.json', JSON.stringify([{ id: 'x', target: { id: 'postgres' }, execute: [{ sql: D }] }]));
       file('m/20260103T0000_d/migration.json', '{}');
     },
+    both: () => {
+      file('m/20260104000000_e/migration.sql', D);
+      file('m/20260104000000_e/ops.json', '[]');
+      file('m/20260104000000_e/migration.json', '{}');
+    },
     stray: () => file('m/by_hand.sql', D),
     nested: () => file('m/20260101000000_a/extra/down.sql', D),
     skipped: () => file('m/dist/migration.sql', D),
@@ -324,16 +329,20 @@ describe('no migration file disappears', () => {
   it('in any combination of tools and stray files', () => {
     for (let bits = 1; bits < 1 << names.length; bits++) {
       const chosen = names.filter((_, i) => bits & (1 << i));
-      if (!chosen.some((n) => ['prisma', 'journal', 'drizzle1', 'prisma8'].includes(n))) continue;
+      if (!chosen.some((n) => ['prisma', 'journal', 'drizzle1', 'prisma8', 'both'].includes(n))) continue;
       rmSync(join(root, 'm'), { recursive: true, force: true });
       for (const name of chosen) LAYOUTS[name]!();
-      const { sets, skipped } = chooseSets(findMigrations(root), 'postgres', (p) => relative(root, p));
+      const { sets, skipped } = chooseSets(findMigrations(root), 'postgres', (...args: string[]) => {
+        // The CLI has a second, optional parameter.
+        expect(args).toHaveLength(1);
+        return relative(root, args[0]!);
+      });
       const checked = new Set(sets.flatMap((s) => s.files.filter((f) => f.problem === undefined).map((f) => relative(root, f.path))));
       const all = readdirSync(join(root, 'm'), { recursive: true, encoding: 'utf8' }).filter((p) => p.endsWith('.sql') || p.endsWith('ops.json')).map((p) => join('m', p));
       const lost = all.filter((p) => !checked.has(p) && !skipped.some((note) => note.includes(p) || note.startsWith(`${dirname(p)} `)));
       expect(lost, chosen.join(' + ')).toEqual([]);
       // Nothing that a tool runs is left with a note only.
-      for (const [layout, path] of [['prisma', 'm/20260101000000_a/migration.sql'], ['journal', 'm/0000_b.sql'], ['drizzle1', 'm/20260102000000_c/migration.sql'], ['prisma8', 'm/20260103T0000_d/ops.json']] as const) {
+      for (const [layout, path] of [['prisma', 'm/20260101000000_a/migration.sql'], ['journal', 'm/0000_b.sql'], ['drizzle1', 'm/20260102000000_c/migration.sql'], ['prisma8', 'm/20260103T0000_d/ops.json'], ['both', 'm/20260104000000_e/migration.sql'], ['both', 'm/20260104000000_e/ops.json']] as const) {
         if (chosen.includes(layout)) expect([...checked], chosen.join(' + ')).toContain(path);
       }
       // A folder that holds nothing but the nested file has really lost its migration.
