@@ -58,6 +58,7 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - An index on an expression blocks writes while it is built (0016).
 - MySQL accepts `INSTANT` for some changes where it refuses `INPLACE`: stored columns next to virtual ones, or on a table with a functional index. Classify with the algorithm that the statement asks for.
 - node-sql-parser takes exponential time on some nestings, and not only `CAST` and `TRIM`. A list of them is never complete, so its input counts the steps (`MeteredInput`). Untrusted SQL only runs in the worker.
+- One statement can hold thousands of actions. A rule that looks at all of them once per action takes quadratic time, which failed CI on Node.js 20 (`security.test.ts`, "hostile input ends quickly"). Compute it once per statement, and do not raise the time limit of the test.
 - A Docker tag such as `mysql:8.4` moves to newer patches, which can behave differently (8.4.8 and 8.4.9 do). Pin the patch in `verify/`.
 - `sql_mode` can be set with an expression or a variable, `standard_conforming_strings` through `set_config()` or `pg_settings`, and gbk, big5 or sjis hide a backslash in a character.
 - A no-break space is a letter for the server, not a space. `--` followed by one starts no comment in MySQL. JavaScript's `\s` and `trim()` are wrong here.

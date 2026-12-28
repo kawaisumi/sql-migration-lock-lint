@@ -82,6 +82,13 @@ function checkActions(stmt: Statement, ctx: RuleContext, clause: string, atEnd: 
   return classes.every((c) => (clause === 'ALGORITHM=INSTANT' ? c === 'instant' || c === 'metadata' : !blocksWrites(c)));
 }
 
+function addsColumnThatFails(stmt: Statement): boolean {
+  const answer = COLUMN_FAILS.get(stmt) ?? stmt.ops.some((op) => op.op === 'add_column' && hasNoImplicitDefault(op.type));
+  COLUMN_FAILS.set(stmt, answer);
+  return answer;
+}
+const COLUMN_FAILS = new WeakMap<Statement, boolean>();
+
 /** Steps and SQL for the same statement with another ALGORITHM / LOCK clause. */
 function clauseGuide(stmt: Statement, ctx: RuleContext, clause: string, then: string[], skip: { start: number; end: number }[] = []): Pick<SafeRewriteGuide, 'steps' | 'sql'> {
   if (!allActionsTake(stmt, ctx, clause, skip.length > 0)) {
@@ -89,7 +96,7 @@ function clauseGuide(stmt: Statement, ctx: RuleContext, clause: string, then: st
   }
   const { sql, step } = withClause(stmt, clause, skip);
   // With a clause it would fail all the same, so sql/required-column-without-default comes first.
-  const fails = stmt.ops.some((op) => op.op === 'add_column' && hasNoImplicitDefault(op.type));
+  const fails = addsColumnThatFails(stmt);
   return { steps: [step, ...then], ...(sql && !fails ? { sql } : {}) };
 }
 
@@ -295,6 +302,7 @@ export const addColumnPositionLock: Rule = {
     const rejected = alter.clause.algorithm === 'INSTANT';
     const classes = classifyMysqlOps(stmt.ops, alter.table, ctx.version, ctx.history);
     const atEnd = classifyMysqlOps(stmt.ops.map((op) => (op.op === 'add_column' ? { ...op, position: undefined } : op) as DdlOp), alter.table, ctx.version, ctx.history);
+    const ranges = stmt.ops.flatMap((o) => (o.op === 'add_column' && o.positionRange ? [o.positionRange] : []));
     return stmt.ops.flatMap((op, i): Finding[] => {
       // Where the action copies the table anyway, the position is not the problem.
       if (op.op !== 'add_column' || !op.position || classes[i] !== 'online-rebuild' || ctx.reported.has(op.offset)) return [];
@@ -303,7 +311,6 @@ export const addColumnPositionLock: Rule = {
       // Nor where the table is rebuilt for another reason as well.
       if (atEnd[i] === 'online-rebuild' && atLeast(ctx.version, 8, 0, 12)) return [];
       const clause = bestAddColumnClause(ctx);
-      const ranges = stmt.ops.flatMap((o) => (o.op === 'add_column' && o.positionRange ? [o.positionRange] : []));
       const keep = clauseGuide(stmt, ctx, INPLACE, []).sql;
       return [
         {
