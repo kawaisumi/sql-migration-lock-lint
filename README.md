@@ -40,7 +40,12 @@ Verdict: safe
 
 ## Install
 
-The packages are not on npm yet, so the `npx` commands on this page do not work until the first release. Until then, install the tarballs from [Releases](https://github.com/kawaisumi/sql-migration-lock-lint/releases), or build from source:
+```sh
+npx sql-migration-lock-lint            # check the Prisma and Drizzle migrations here
+npm install --global sql-migration-lock-lint sql-migration-lock-lint-mcp
+```
+
+Or build from source:
 
 ```sh
 git clone https://github.com/kawaisumi/sql-migration-lock-lint.git
