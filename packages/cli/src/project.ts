@@ -1,5 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { MAX_INPUT_LENGTH, type Dialect } from 'sql-migration-lock-lint-core';
 import { chooseSets, findMigrations, loadMigrations, selectMigrations, type LoadedMigration, type MigrationSet } from 'sql-migration-lock-lint-core/node';
 import { repositoryRoot } from './config.js';
@@ -13,6 +13,8 @@ export interface ProjectSet {
 export interface ProjectInput {
   dialect: Dialect;
   sets: ProjectSet[];
+  /** Changed files that look like migrations and that nobody can place. */
+  unknown: string[];
   /** For stderr: what was found, and what is left out. */
   notes: string[];
 }
@@ -32,9 +34,9 @@ export function readProject(directory: string, wanted: Dialect | undefined, { on
     throw new UsageError(`Cannot open ${displayPath(directory)}. "lock-lint --help" lists the commands.`);
   }
   if (!isDirectory) throw new UsageError(`${displayPath(directory)} is not a directory. For single files use: lock-lint lint <file> --dialect <name>`);
-  const { sets, skipped } = chooseSets(findMigrations(resolve(directory)), wanted, displayPath);
-  const all = sets.flatMap((s) => s.files.map((f) => f.path));
-  const changed = only === undefined ? undefined : changedFiles(only, new Set(all));
+  const scan = findMigrations(resolve(directory));
+  const { sets, skipped } = chooseSets(scan, wanted, displayPath);
+  const changed = only === undefined ? undefined : changedFiles(only, realPath(resolve(directory)), pathsOf(sets), pathsOf(scan.sets));
   const notes = [...skipped, ...(changed?.notes ?? [])];
   const chosen = sets.map((set) => {
     const files = selectMigrations(set.files, { ...(changed ? { paths: changed.migrations } : {}), ...(last !== undefined ? { last } : {}) });
@@ -43,10 +45,24 @@ export function readProject(directory: string, wanted: Dialect | undefined, { on
     notes.push(`${set.tool} for ${set.dialect === 'mysql' ? 'MySQL' : 'PostgreSQL'} in ${displayPath(set.directory)}: checking ${which} migration${set.files.length === 1 ? '' : 's'}`);
     return { set, files: loadMigrations(files, { fileBytes: MAX_INPUT_LENGTH * 4 }, displayPath) };
   });
-  return { dialect: sets[0]!.dialect, sets: chosen.filter((s) => s.files.length > 0), notes };
+  return { dialect: sets[0]!.dialect, sets: chosen.filter((s) => s.files.length > 0), unknown: changed?.unknown ?? [], notes };
 }
 
-function changedFiles(list: string, migrations: ReadonlySet<string>): { migrations: Set<string>; notes: string[] } {
+function realPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/** Every file of the sets, by its own path and by the one behind any links. */
+function pathsOf(sets: MigrationSet[]): Map<string, string> {
+  const paths = new Set(sets.flatMap((s) => s.files.flatMap((f) => (f.journal ? [f.path, f.journal.path] : [f.path]))));
+  return new Map([...paths].flatMap((p) => [[realPath(p), p] as const, [p, p] as const]));
+}
+
+function changedFiles(list: string, root: string, migrations: ReadonlyMap<string, string>, known: ReadonlyMap<string, string>): { migrations: Set<string>; unknown: string[]; notes: string[] } {
   // "git diff -z" separates with NUL and never quotes.
   const names = (list.includes('\0') ? list.split('\0') : list.split(/\r?\n/)).filter((n) => n !== '');
   if (!list.includes('\0') && names.some((n) => n.startsWith('"'))) {
@@ -54,17 +70,28 @@ function changedFiles(list: string, migrations: ReadonlySet<string>): { migratio
   }
   const bases = [...new Set([process.cwd(), repositoryRoot()])].filter((b) => b !== undefined);
   const found = new Set<string>();
-  const others: string[] = [];
+  const unknown = new Set<string>();
+  const others = new Set<string>();
   let exists = false;
   for (const name of names) {
-    const candidates = bases.map((b) => resolve(b, name));
-    const hits = candidates.filter((c) => migrations.has(c));
+    const candidates = bases.map((b) => resolve(b, name)).flatMap((c) => [c, realPath(c)]);
+    const hits = candidates.flatMap((c) => migrations.get(c) ?? []);
     for (const hit of hits) found.add(hit);
-    exists ||= hits.length > 0 || candidates.some((c) => existsSync(c));
-    if (hits.length === 0 && /\.sql$/i.test(name)) others.push(displayPath(resolve(name)));
+    const real = candidates.filter((c) => existsSync(c));
+    exists ||= hits.length > 0 || real.length > 0;
+    if (hits.length > 0 || real.some((c) => known.has(c))) continue;
+    // In a directory that is not searched, for example. It must not look like a change without migrations.
+    const migration = real.find((c) => c.startsWith(`${root}${sep}`) && looksGenerated(c));
+    if (migration !== undefined) unknown.add(displayPath(migration));
+    else if (/\.sql$/i.test(name)) others.add(displayPath(resolve(name)));
   }
   // A list with other base paths would otherwise look like a change without migrations.
   if (names.length > 0 && !exists) throw new UsageError('None of the files that --only lists exists. Write the paths as git does: relative to the repository, and without deleted files (--diff-filter=d).');
-  const notes = others.length === 0 ? [] : [`Not checked, because Prisma and Drizzle do not run them: ${others.slice(0, 10).join(', ')}${others.length > 10 ? ', ...' : ''}`];
-  return { migrations: found, notes };
+  const shown = [...others];
+  const notes = shown.length === 0 ? [] : [`Not checked, because no Prisma or Drizzle migration of ${displayPath(root)} is there: ${shown.slice(0, 10).join(', ')}${shown.length > 10 ? ', ...' : ''}`];
+  return { migrations: found, unknown: [...unknown], notes };
+}
+
+function looksGenerated(path: string): boolean {
+  return /^(?:migration\.sql|ops\.json)$/.test(basename(path)) || (path.endsWith('.sql') && existsSync(join(dirname(path), 'meta', '_journal.json')));
 }

@@ -303,9 +303,9 @@ describe('configuration and generated migrations', () => {
 
   it('reads .locklintrc.json, and an argument wins over it', async () => {
     const sql = 'ALTER TABLE users ADD COLUMN a INT AFTER b, ALGORITHM=INSTANT;';
-    config({ dialect: 'mysql', version: '8.0.28', rules: { 'sql/limit-without-order-by': 'off' }, placeholders: { t: 'users' } });
+    config({ dialect: 'mysql', version: '8.0.28', rules: { 'sql/limit-without-order-by': 'off', 'sql/data-loss': ['off', {}] }, placeholders: { t: 'users' } });
     const { structuredContent: r } = await c.call('lint_sql', { sql });
-    expect(r).toMatchObject({ version: '8.0.28', verdict: 'unsafe', config: { file: '.locklintrc.json', rulesOff: ['sql/limit-without-order-by'] } });
+    expect(r).toMatchObject({ version: '8.0.28', verdict: 'unsafe', config: { file: '.locklintrc.json', rulesOff: ['sql/limit-without-order-by', 'sql/data-loss'] } });
     expect((await c.call('lint_sql', { sql, version: '8.0.36' })).structuredContent.verdict).toBe('safe');
     expect((await c.call('lint_sql', { sql: 'SELECT 1 FROM ${t} LIMIT 5;' })).structuredContent.verdict).toBe('safe');
     expect((await c.call('lint_migration_file', { last: 1 })).structuredContent.version).toBe('8.0.28');
@@ -321,7 +321,7 @@ describe('configuration and generated migrations', () => {
   });
 
   it('a broken configuration is an error and is not quoted', async () => {
-    for (const broken of ['TOKEN=hunter2', { rulez: 'hunter2' }, { dialect: 'hunter2' }, { rules: { 'sql/data-loss': 'hunter2' } }, { version: 5 }]) {
+    for (const broken of ['TOKEN=hunter2', { rulez: 'hunter2' }, { dialect: 'hunter2' }, { rules: { 'sql/data-loss': 'hunter2' } }, { rules: { hunter2: 'off' } }, { version: 5 }]) {
       config(broken);
       for (const [tool, args] of [['lint_sql', { sql: 'SELECT 1;' }], ['lint_migration_file', {}]] as const) {
         const r = await c.call(tool, args);

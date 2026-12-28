@@ -89,7 +89,7 @@ export class Project {
       const project = this.scan();
       const sets = project?.sets.filter((s) => s.files.some((f) => covers(f.path))) ?? [];
       if (sets.length > 0) {
-        scan = { sets, traces: new Set() };
+        scan = { sets, traces: new Set(), unseen: [] };
         paths = new Set(sets.flatMap((s) => s.files.map((f) => f.path).filter(covers)));
         // All of it was asked for, so that last can choose.
         if (sets.every((s) => s.files.every((f) => covers(f.path)))) paths = undefined;

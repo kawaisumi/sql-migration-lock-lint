@@ -14,7 +14,7 @@ import { EngineHost, finishResult, LintFailure, parseDialect, parseFailOn, type 
 import pkg from '../package.json' with { type: 'json' };
 import { loadConfig } from './config.js';
 import { collectFiles, decode, displayPath, earlierFiles, readSqlFile, UsageError } from './files.js';
-import { format, type FileResult, type Format } from './format.js';
+import { defuse, format, type FileResult, type Format } from './format.js';
 import { readProject } from './project.js';
 
 /** 0: nothing at or above --fail-on, 1: findings, 2: the check itself did not run. */
@@ -60,6 +60,9 @@ function settingsOf(flags: LintFlags, config: Config): Settings {
   const failOn = parseFailOn(flags.failOn ?? config.failOn ?? 'error');
   if (!['text', 'json', 'sarif'].includes(flags.format)) throw new UsageError('Unknown format. Use text, json or sarif.');
   if (!['migration', 'query'].includes(flags.mode)) throw new UsageError('Unknown mode. Use migration or query.');
+  // A pull request can change the file, so its effect is said each time.
+  const off = Object.entries(config.rules ?? {}).flatMap(([id, setting]) => ((Array.isArray(setting) ? setting[0] : setting) === 'off' ? [id] : []));
+  if (off.length > 0) process.stderr.write(`Rules that the configuration switches off: ${off.join(', ')}\n`);
   const version = flags.version ?? config.version;
   const singleTransaction = flags.singleTransaction ?? config.singleTransaction;
   return {
@@ -146,18 +149,22 @@ async function runCheck(directory: string, flags: CheckFlags): Promise<number> {
   if (flags.last !== undefined && !/^[1-9]\d{0,5}$/.test(flags.last)) throw new UsageError('--last needs a number of migrations, for example --last 1.');
   if (flags.only === '-' && process.stdin.isTTY) throw new UsageError('Pipe the list of changed files into the command.');
   const only = flags.only === undefined ? undefined : flags.only === '-' ? await readStdin() : readSqlFile(flags.only);
-  const { dialect, sets, notes } = readProject(directory, wanted, {
+  const { dialect, sets, unknown, notes } = readProject(directory, wanted, {
     ...(only !== undefined ? { only } : {}),
     ...(flags.last !== undefined ? { last: Number(flags.last) } : {}),
   });
   checkVersion(dialect, version);
-  for (const note of notes) process.stderr.write(`${note}\n`);
-  if (sets.length === 0) process.stderr.write('The list for --only names no migration, so there is nothing to check.\n');
+  for (const note of notes) process.stderr.write(`${defuse(note)}\n`);
+  if (sets.length + unknown.length === 0) process.stderr.write('The list for --only names no migration, so there is nothing to check.\n');
   const results = await withEngine(async (engine) => {
     const all: FileResult[] = [];
     for (const { set, files } of sets) all.push(...(await lintHistory(engine, files, { ...options, dialect, runner: set.runner })));
     return all;
   });
+  for (const file of unknown) {
+    const diagnostics = [notChecked('It looks like a migration, but it is not part of the ones that were found. Pass its directory to the check command, or the file to the lint command.')];
+    results.push({ file, dialect, version: results[0]?.version ?? resolveVersion(dialect, version).text, statements: 0, verdict: 'unsafe', diagnostics, ignored: [] });
+  }
   return report(results, flags, failOn);
 }
 

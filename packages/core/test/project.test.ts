@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -230,3 +230,68 @@ it('no project file is ever loaded as code', () => {
   const source = readdirSync(fileURLToPath(new URL('../src/node', import.meta.url))).map((f) => readFileSync(new URL(`../src/node/${f}`, import.meta.url), 'utf8'));
   for (const text of source) expect(text).not.toMatch(/\bimport\(|\brequire\(|createRequire|node:vm|\beval\(/);
 });
+
+describe('attack test before the release', () => {
+  it('a stray file further up does not hide the real migrations', () => {
+    copy('prisma-7', 'app');
+    file('migration_lock.toml', 'provider = "postgresql"\n');
+    file('docs/migration.sql', 'SELECT 1;');
+    file('20260101_x/migration.sql', 'SELECT 1;');
+    file('app/db/migrations/tenant/migrations/migration_lock.toml', 'provider = "postgresql"\n');
+    file('app/db/migrations/tenant/migrations/1_bad/migration.sql', 'DROP TABLE users;');
+    expect(findMigrations(root).sets.map((s) => relative(root, s.directory))).toEqual(['', 'app/db/migrations', 'app/db/migrations/tenant/migrations']);
+    expect(check(root).map((r) => r.verdict)).toContain('unsafe');
+  });
+
+  it.each(['CREATE TABLE k(x int);--> statement-breakpoint DROP TABLE users;', 'SELECT 1; -- x --> statement-breakpoint DROP TABLE users;', 'SELECT 1; -- a --> statement-breakpoint -- b --> statement-breakpoint DROP TABLE users;'])(
+    'Drizzle runs what follows its marker: %s',
+    (sql) => {
+      copy('drizzle-1-postgresql');
+      file('drizzle/20270101000000_x/migration.sql', sql);
+      file('drizzle/20270101000000_x/snapshot.json', '{}');
+      expect(check(root, {}, 1)[0]!.diagnostics.map((d) => d.ruleId)).toContain('sql/data-loss');
+    },
+  );
+
+  it.skipIf(process.getuid?.() === 0)('a directory that cannot be read is named, and the rest is checked', () => {
+    copy('prisma-7');
+    file('data/pg/x');
+    chmodSync(join(root, 'data/pg'), 0);
+    const { skipped, sets } = chooseSets(findMigrations(root), undefined, (p) => relative(root, p));
+    chmodSync(join(root, 'data/pg'), 0o700);
+    expect(sets).toHaveLength(1);
+    expect(skipped).toEqual(['data/pg was not searched: it cannot be read.']);
+  });
+
+  it('large JSON files are refused before they are parsed', () => {
+    copy('prisma-8');
+    const big = ' '.repeat(10_000_000);
+    for (let i = 10; i < 22; i++) {
+      file(`migrations/app/20270101T00${i}_x/ops.json`, `[]${big}`);
+      file(`migrations/app/20270101T00${i}_x/migration.json`, `{}${big}`);
+    }
+    const start = Date.now();
+    expect(() => check(root)).toThrow('larger than');
+    expect(Date.now() - start).toBeLessThan(3000);
+  });
+
+  it('a snapshot of any size names its database', () => {
+    copy('drizzle-1-mysql');
+    file('drizzle/20261227151451_init/snapshot.json', `{ "version": "6", "dialect": "mysql", "x": "${'x'.repeat(30_000_000)}" }`);
+    expect(findMigrations(root).sets[0]!.dialect).toBe('mysql');
+  });
+
+  it('a lock file with two providers says nothing', () => {
+    copy('prisma-7');
+    file('db/migrations/migration_lock.toml', 'x = """\nprovider = "mysql"\n"""\nprovider = "postgresql"\n');
+    expect(() => check(root)).toThrow('does not say for which database');
+  });
+
+  it('ops.json with something unknown is not checked in full', () => {
+    const op = { target: { id: 'postgres' }, precheck: [], execute: [{ sql: 'SELECT 1' }], postcheck: [] };
+    expect(sqlOfOps(JSON.stringify([op])).problems).toEqual([]);
+    expect(sqlOfOps(JSON.stringify([{ ...op, cleanup: [{ sql: 'DROP TABLE users' }] }])).problems).toHaveLength(1);
+    expect(sqlOfOps(JSON.stringify([{ ...op, execute: [{ sql: 'SELECT 1', then: 'DROP TABLE users' }] }])).problems).toHaveLength(1);
+  });
+});
+

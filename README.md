@@ -75,8 +75,11 @@ npx sql-migration-lock-lint --only changed --version 16
 | Drizzle 1.0 (checked with the release candidate) | `snapshot.json` next to `migration.sql` | The same |
 
 - Only the generated files are read. Your `prisma.config.ts` or `drizzle.config.ts` is code, and is never run.
+- `npx` itself obeys the project: an `.npmrc` can run code or name another registry, and a copy in `node_modules` runs first. For a project that you do not trust, install the tool globally and run `lock-lint` from another directory: `lock-lint check /path/to/project`.
 - Prisma 8 no longer writes `.sql` files. The linter reads the SQL in `ops.json` and names the lines there. To change it, edit `migration.ts` and let Prisma write `ops.json` again. JSON has no comments, so an exception needs a rule setting in `.locklintrc.json`.
+- Hidden directories, `node_modules`, `dist`, `build`, `coverage` and `vendor` are not searched. Links and directories that cannot be read are named. With `--only`, a changed migration in such a place is reported as not checked.
 - An empty `ops.json`, a missing migration file, a broken journal or a symbolic link is reported as not checked.
+- When the Drizzle journal changed, `--only` reports every entry that is as new as the changed files, because an old file can have a new entry.
 - Drizzle runs everything that is pending in one transaction, but the linter looks at each migration on its own. Deploy a migration that takes a lock and the slow one that follows it separately.
 - SQLite, SQL Server and other databases are named and skipped. When nothing is left to check, the exit code is 2.
 - For Django, Laravel, Knex, Flyway and others, pass the `.sql` files or their directory to `lock-lint lint`.
@@ -87,7 +90,7 @@ Copy this to `.github/workflows/lock-lint.yml` ([source](examples/github-actions
 
 ```yaml
 name: SQL migrations
-on: pull_request
+on: pull_request # never pull_request_target, which would give the code of the pull request a token
 permissions:
   contents: read
 jobs:
@@ -97,6 +100,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2 # the pull request and the branch it goes into
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24

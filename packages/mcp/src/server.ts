@@ -8,6 +8,7 @@ import { MAX_FILE_BYTES, Project } from './project-files.js';
 
 /** Keeps one bad file from filling the context window of the client. */
 const MAX_DIAGNOSTICS = 50;
+const MAX_LISTED = 20;
 
 const dialect = z.enum(['mysql', 'postgres', 'postgresql', 'pg']).describe('Database of the SQL. postgresql and pg mean postgres.');
 const optionalDialect = dialect.optional().describe('Database of the SQL. Default: the dialect in .locklintrc.json, or the one that the Prisma or Drizzle migrations of the project are for.');
@@ -62,6 +63,7 @@ const lintOutput = {
   file: z.string().optional(),
   filesChecked: z.number().int().optional(),
   migrations: z.array(z.object({ tool: z.string(), directory: z.string() })).optional().describe('Generated migrations that were recognized'),
+  migrationsLeftOut: z.number().int().optional().describe('More directories that were checked as well'),
   skipped: z.array(z.string()).optional().describe('What was found but not checked'),
   config: z.object({ file: z.string(), rulesOff: z.array(z.string()).optional() }).optional().describe('Configuration file that was used, and the rules that it switches off'),
   dialect: z.string(),
@@ -103,13 +105,13 @@ function toResult({ results, file, detail, config, migrations, skipped = [] }: R
   const verdict = worstVerdict(results.map(({ result }) => result.verdict));
   const ignored = results.flatMap(({ file: name, result }) => result.ignored.map((i) => ({ ...(name !== undefined ? { file: name } : {}), ...i })));
   const first = results[0]!.result;
-  const rulesOff = Object.entries(config?.rules ?? {}).flatMap(([id, setting]) => (setting === 'off' ? [id] : []));
+  const rulesOff = Object.entries(config?.rules ?? {}).flatMap(([id, setting]) => ((Array.isArray(setting) ? setting[0] : setting) === 'off' ? [id] : []));
   const structuredContent = {
     verdict,
     safe: verdict === 'safe',
     ...(file !== undefined ? { file } : results[0]!.file !== undefined ? { filesChecked: results.length } : {}),
-    ...(migrations ? { migrations } : {}),
-    ...(skipped.length > 0 ? { skipped } : {}),
+    ...(migrations ? { migrations: migrations.slice(0, MAX_LISTED), ...(migrations.length > MAX_LISTED ? { migrationsLeftOut: migrations.length - MAX_LISTED } : {}) } : {}),
+    ...(skipped.length > 0 ? { skipped: skipped.slice(0, MAX_LISTED) } : {}),
     ...(config ? { config: { file: CONFIG_NAME, ...(rulesOff.length > 0 ? { rulesOff } : {}) } } : {}),
     dialect: first.dialect,
     version: first.version,

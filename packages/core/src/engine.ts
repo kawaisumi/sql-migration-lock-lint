@@ -29,7 +29,7 @@ const FIXED_SEVERITY = new Set(RULES.filter((r) => r.fixedSeverity).map((r) => r
 export function validateRuleSettings(rules: Record<string, unknown>): Record<string, RuleSetting> {
   const out: Record<string, RuleSetting> = Object.create(null) as Record<string, RuleSetting>;
   for (const [id, value] of Object.entries(rules)) {
-    if (!RULE_IDS.includes(id)) throw new Error(`Unknown rule in configuration: ${JSON.stringify(id.slice(0, 80))}.`);
+    if (!RULE_IDS.includes(id)) throw new Error(`Unknown rule in configuration${/^(?:mysql|pg|sql)\/[a-z-]{1,50}$/.test(id) ? `: ${id}` : ''}. "lock-lint rules" lists them.`);
     const severity: unknown = Array.isArray(value) ? value[0] : value;
     if (severity !== 'off' && severity !== 'error' && severity !== 'warning' && severity !== 'info') {
       throw new Error(`Invalid setting for ${id}. Use "off", "error", "warning" or "info".`);

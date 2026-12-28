@@ -1,5 +1,5 @@
-import { constants, readdirSync, type Dirent } from 'node:fs';
-import { basename, join } from 'node:path';
+import { closeSync, constants, openSync, readdirSync, readSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { basename, join, relative, sep } from 'node:path';
 import { notChecked } from '../engine.js';
 import type { SourceFile } from '../run.js';
 import type { Diagnostic, Dialect, LintResult, Runner } from '../types.js';
@@ -23,6 +23,8 @@ export interface MigrationFile {
   problem?: string;
   /** The tool cannot run at all, so this is reported whatever was asked for. */
   broken?: true;
+  /** Drizzle up to 0.x: the entry that makes it run. */
+  journal?: { path: string; when: number };
 }
 
 export interface MigrationSet {
@@ -41,13 +43,17 @@ export interface ProjectScan {
   sets: MigrationSet[];
   /** Tools whose schema or configuration is there. Their migrations may be missing. */
   traces: Set<MigrationTool>;
+  /** Directories that nobody looked into, because they are links or cannot be read. */
+  unseen: { path: string; why: 'link' | 'unreadable' }[];
 }
 
 /** Copies and foreign code. Directories that start with a dot are skipped as well. */
 const SKIPPED = new Set(['node_modules', 'dist', 'build', 'coverage', 'vendor']);
 export const SKIPPED_NOTE = 'Hidden directories, node_modules, dist, build, coverage and vendor are not searched.';
 const MAX_ENTRIES = 200_000;
-const MAX_JSON_BYTES = 20_000_000;
+/** For one file, and for all that the search reads. The time limit of the worker does not cover the search. */
+const MAX_JSON_BYTES = 4_000_000;
+const MAX_TOTAL_JSON_BYTES = 40_000_000;
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const LINK = 'Symbolic links are not followed.';
 
@@ -67,49 +73,94 @@ const byName = (a: { name: string }, b: { name: string }): number => (a.name < b
 
 class Scanner {
   private seen = 0;
+  private jsonBytes = 0;
   constructor(private readonly maxEntries: number) {}
 
-  list(directory: string): Dirent[] {
+  /** Undefined when the directory cannot be read. */
+  list(directory: string): Dirent[] | undefined {
     let entries: Dirent[];
     try {
       entries = readdirSync(directory, { withFileTypes: true });
     } catch {
-      throw new LintFailure('A directory of the project cannot be read. The project was not checked.');
+      return undefined;
     }
     this.seen += entries.length;
     if (this.seen > this.maxEntries) throw new LintFailure(`The directory holds more than ${this.maxEntries} files. Check a part of it.`);
     return entries.sort(byName);
   }
+
+  json(path: string): unknown {
+    const text = readSqlText(path, MAX_JSON_BYTES, NO_FOLLOW);
+    this.jsonBytes += text.length;
+    if (this.jsonBytes > MAX_TOTAL_JSON_BYTES) throw new LintFailure('The migrations hold too much JSON to search. Check a part of the project.');
+    try {
+      return JSON.parse(text);
+    } catch {
+      // The JSON error message quotes the file.
+      throw new LintFailure(`${/^[\w.]+$/.exec(basename(path))?.[0] ?? 'A file'} of a migration is not valid JSON. The project was not checked.`);
+    }
+  }
+
+  tryJson(path: string): unknown {
+    try {
+      return this.json(path);
+    } catch {
+      return undefined;
+    }
+  }
 }
 
 export function findMigrations(root: string, maxEntries = MAX_ENTRIES): ProjectScan {
   const scanner = new Scanner(maxEntries);
-  const scan: ProjectScan = { sets: [], traces: new Set() };
+  const scan: ProjectScan = { sets: [], traces: new Set(), unseen: [] };
   const pending = [root];
   for (let dir = pending.pop(); dir !== undefined; dir = pending.pop()) {
     const entries = scanner.list(dir);
+    if (!entries) {
+      if (dir === root) throw new LintFailure('The directory cannot be read.');
+      scan.unseen.push({ path: dir, why: 'unreadable' });
+      continue;
+    }
     for (const e of entries) {
       if (/^prisma\.config\.\w+$|\.prisma$/.test(e.name)) scan.traces.add('Prisma');
       if (/^drizzle[\w.-]*\.config\.\w+$/.test(e.name)) scan.traces.add('Drizzle');
     }
     const set = recognize(dir, entries, scanner);
     if (set) scan.sets.push(set);
-    else for (const e of entries) if (e.isDirectory() && !e.name.startsWith('.') && !SKIPPED.has(e.name)) pending.push(join(dir, e.name));
+    // The search goes on below a set, or a stray file further up would hide the real migrations.
+    for (const e of entries) {
+      if (e.name.startsWith('.') || SKIPPED.has(e.name)) continue;
+      const path = join(dir, e.name);
+      if (e.isDirectory()) pending.push(path);
+      else if (e.isSymbolicLink() && !set?.files.some((f) => f.path === path) && leadsAway(path, root)) scan.unseen.push({ path, why: 'link' });
+    }
   }
   scan.sets.sort((a, b) => (a.directory < b.directory ? -1 : 1));
   return scan;
+}
+
+/** A link to a directory that the search does not reach on its own path. */
+function leadsAway(link: string, root: string): boolean {
+  try {
+    if (!statSync(link).isDirectory()) return false;
+    const inside = relative(realpathSync(root), realpathSync(link)).split(sep);
+    return inside[0] === '..' || inside.some((part) => part.startsWith('.') || SKIPPED.has(part));
+  } catch {
+    return false;
+  }
 }
 
 function recognize(directory: string, entries: Dirent[], scanner: Scanner): MigrationSet | undefined {
   const has = (name: string): boolean => entries.some((e) => e.name === name && !e.isDirectory());
   if (has('migration_lock.toml')) {
     const lock = readSqlText(join(directory, 'migration_lock.toml'), 100_000, NO_FOLLOW);
-    const provider = /^[ \t]*provider[ \t]*=[ \t]*["']([^"'\r\n]*)["']/m.exec(lock)?.[1];
-    return { tool: 'Prisma', directory, ...database(provider), runner: 'prisma', files: inFolders(directory, entries, scanner, 'migration.sql') };
+    const providers = new Set([...lock.matchAll(/^[ \t]*provider[ \t]*=[ \t]*["']([^"'\r\n]*)["']/gm)].map((m) => m[1]));
+    // More than one means that a part of the file only looks like the setting.
+    return { tool: 'Prisma', directory, ...database(providers.size === 1 ? [...providers][0] : undefined), runner: 'prisma', files: inFolders(directory, entries, scanner, 'migration.sql') };
   }
 
-  if (entries.some((e) => e.name === 'meta' && e.isDirectory()) && scanner.list(join(directory, 'meta')).some((e) => e.name === '_journal.json')) {
-    const journal = readJson(join(directory, 'meta', '_journal.json'));
+  if (entries.some((e) => e.name === 'meta' && e.isDirectory()) && scanner.list(join(directory, 'meta'))?.some((e) => e.name === '_journal.json')) {
+    const journal = scanner.json(join(directory, 'meta', '_journal.json'));
     return { tool: 'Drizzle', directory, ...database(field(journal, 'dialect')), runner: 'drizzle', files: fromJournal(directory, entries, journal) };
   }
 
@@ -118,15 +169,14 @@ function recognize(directory: string, entries: Dirent[], scanner: Scanner): Migr
   for (const folder of folders) {
     // Every tool names its folders so. Without this check the whole project would be listed twice.
     if (!/^\d+(?:T\d+)?_/.test(folder.name)) continue;
-    const names = new Set(scanner.list(join(directory, folder.name)).map((e) => e.name));
+    const names = new Set(scanner.list(join(directory, folder.name))?.map((e) => e.name));
     if (names.has('snapshot.json') && names.has('migration.sql')) {
       const files = inFolders(directory, entries, scanner, 'migration.sql');
-      const latest = readJson(join(directory, folder.name, 'snapshot.json'));
-      return { tool: 'Drizzle', directory, ...database(field(latest, 'dialect')), runner: 'drizzle', files };
+      return { tool: 'Drizzle', directory, ...database(snapshotDialect(join(directory, folder.name, 'snapshot.json'))), runner: 'drizzle', files };
     }
     if (names.has('ops.json') && names.has('migration.json')) {
-      const files = chained(directory, inFolders(directory, entries, scanner, 'ops.json', 'ops'));
-      return { tool: 'Prisma', directory, ...opsDatabase(files), runner: 'prisma-8', files };
+      const files = chained(inFolders(directory, entries, scanner, 'ops.json', 'ops'), scanner);
+      return { tool: 'Prisma', directory, ...opsDatabase(files, scanner), runner: 'prisma-8', files };
     }
     if (names.has('migration.sql')) timestamped++;
   }
@@ -142,12 +192,32 @@ function inFolders(directory: string, entries: Dirent[], scanner: Scanner, name:
     if (folder.isSymbolicLink()) return [{ path: join(directory, folder.name), kind, problem: LINK }];
     if (!folder.isDirectory()) return [];
     const inside = scanner.list(join(directory, folder.name));
+    if (!inside) return /^\d+(?:T\d+)?_/.test(folder.name) ? [{ path, kind, problem: 'The folder cannot be read.', broken: true }] : [];
     const file = inside.find((e) => e.name === name);
     if (file) return [{ path, kind, ...(file.isFile() ? {} : { problem: file.isSymbolicLink() ? LINK : 'It is not a regular file.' }) }];
     // A folder that belongs to the tool but has lost its SQL.
     const isMigration = /^\d+(?:T\d+)?_/.test(folder.name) && inside.length > 0;
     return isMigration ? [{ path, kind, problem: 'The folder of this migration has no such file.', broken: true }] : [];
   });
+}
+
+/** Read from the start of the file, because a snapshot of a large schema is large as well. */
+function snapshotDialect(path: string): string | undefined {
+  const head = Buffer.alloc(4096);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | NO_FOLLOW);
+  } catch {
+    return undefined;
+  }
+  try {
+    const text = head.toString('utf8', 0, readSync(fd, head, 0, head.length, 0));
+    return /^\s*\{\s*(?:"\w+"\s*:\s*"[^"\\]*"\s*,\s*)*?"dialect"\s*:\s*"([^"\\]*)"/.exec(text)?.[1];
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function fromJournal(directory: string, entries: Dirent[], journal: unknown): MigrationFile[] {
@@ -163,7 +233,8 @@ function fromJournal(directory: string, entries: Dirent[], journal: unknown): Mi
     const tag = field(entry, 'tag');
     const found = typeof tag === 'string' ? sql.get(`${tag}.sql`) : undefined;
     if (found) {
-      files.push(file(found));
+      const when = field(entry, 'when');
+      files.push({ ...file(found), journal: { path: journalPath, when: typeof when === 'number' ? when : Number.POSITIVE_INFINITY } });
       sql.delete(found.name);
     } else missing = true;
   }
@@ -172,10 +243,10 @@ function fromJournal(directory: string, entries: Dirent[], journal: unknown): Mi
   return [...files, ...[...sql.values()].map(file)];
 }
 
-function opsDatabase(files: MigrationFile[]): Database {
+function opsDatabase(files: MigrationFile[], scanner: Scanner): Database {
   for (const f of files) {
     if (f.problem !== undefined) continue;
-    const ops = readJson(f.path);
+    const ops = scanner.tryJson(f.path);
     const id = Array.isArray(ops) ? field(field(ops[0], 'target'), 'id') : undefined;
     if (id !== undefined) return database(id);
   }
@@ -184,9 +255,9 @@ function opsDatabase(files: MigrationFile[]): Database {
 }
 
 /** Prisma 8 runs its migrations along the chain of from and to. Two names with the same minute say nothing. */
-function chained(directory: string, files: MigrationFile[]): MigrationFile[] {
+function chained(files: MigrationFile[], scanner: Scanner): MigrationFile[] {
   const links = files.map((file) => {
-    const meta = file.problem === undefined ? tryJson(join(file.path, '..', 'migration.json')) : undefined;
+    const meta = file.problem === undefined ? scanner.tryJson(join(file.path, '..', 'migration.json')) : undefined;
     return { file, from: field(meta, 'from'), to: field(meta, 'to') };
   });
   const reached = new Set<unknown>([null, undefined]);
@@ -202,24 +273,6 @@ function chained(directory: string, files: MigrationFile[]): MigrationFile[] {
 
 function field(value: unknown, name: string): unknown {
   return typeof value === 'object' && value !== null && Object.hasOwn(value, name) ? (value as Record<string, unknown>)[name] : undefined;
-}
-
-function readJson(path: string): unknown {
-  const text = readSqlText(path, MAX_JSON_BYTES, NO_FOLLOW);
-  try {
-    return JSON.parse(text);
-  } catch {
-    // The JSON error message quotes the file.
-    throw new LintFailure(`${/^[\w.]+$/.exec(basename(path))?.[0] ?? 'A file'} of a migration is not valid JSON. The project was not checked.`);
-  }
-}
-
-function tryJson(path: string): unknown {
-  try {
-    return readJson(path);
-  } catch {
-    return undefined;
-  }
 }
 
 export interface LoadedMigration extends SourceFile {
@@ -241,6 +294,14 @@ export interface Selected extends MigrationFile {
 
 /** Leaves out what comes after the last file that is reported. */
 export function selectMigrations(files: MigrationFile[], { paths, last }: { paths?: ReadonlySet<string>; last?: number }): Selected[] {
+  const changed = paths;
+  if (changed && files.some((f) => f.journal !== undefined && changed.has(f.journal.path))) {
+    // Drizzle runs what is newer than the last migration that it ran, and the change of the journal can be a new entry for an old file.
+    const times = files.filter((f) => changed.has(f.path)).map((f) => f.journal?.when ?? Number.POSITIVE_INFINITY);
+    const since = times.length === 0 ? Number.NEGATIVE_INFINITY : Math.min(...times);
+    const last = files.reduce((n, f, i) => (changed.has(f.path) ? i : n), -1);
+    paths = new Set([...changed, ...files.filter((f, i) => f.journal !== undefined && (f.journal.when >= since || i > last)).map((f) => f.path)]);
+  }
   const selected = files.map((f, i) => {
     const wanted = paths ? paths.has(f.path) : last === undefined || i >= files.length - last;
     return { ...f, historyOnly: !wanted && f.broken !== true };
@@ -269,6 +330,10 @@ export function loadMigrations(files: Selected[], limits: LoadLimits, show: (pat
   });
 }
 
+const OPERATION_KEYS = new Set(['id', 'label', 'summary', 'operationClass', 'invariantId', 'target', 'meta', 'precheck', 'execute', 'postcheck']);
+const STEP_KEYS = new Set(['description', 'sql', 'params', 'expectation', 'meta']);
+/** Something that this linter has not seen could hold SQL as well. */
+const hasMore = (value: unknown, known: ReadonlySet<string>): boolean => typeof value === 'object' && value !== null && Object.keys(value).some((k) => !known.has(k));
 const UNKNOWN_FORMAT = 'ops.json has a format that this version of the linter does not know.';
 
 /** Everything that Prisma 8 runs, in its order: the checks before a step, the step, and the checks after it. */
@@ -302,12 +367,13 @@ export function sqlOfOps(text: string): { sql: string; lines: number[]; problems
     const target = field(field(op, 'target'), 'id');
     const phases = ['precheck', 'execute', 'postcheck'].map((name) => field(op, name));
     // An empty list is fine: some operations only check something.
-    if (target !== 'postgres' || !phases.every(Array.isArray)) {
+    if (target !== 'postgres' || !phases.every(Array.isArray) || hasMore(op, OPERATION_KEYS)) {
       problems.add(UNKNOWN_FORMAT);
       continue;
     }
     for (const step of phases.flat()) {
       const sql = field(step, 'sql');
+      if (hasMore(step, STEP_KEYS)) problems.add(UNKNOWN_FORMAT);
       if (typeof sql !== 'string') {
         problems.add(UNKNOWN_FORMAT);
         continue;
@@ -340,6 +406,8 @@ export function finishResult(result: LintResult, { lines, problems }: LoadedMigr
   };
 }
 
+const MAX_NOTES = 10;
+
 export interface Choice {
   sets: (MigrationSet & { dialect: Dialect })[];
   /** What was found but is left out, in words for the user. */
@@ -347,18 +415,22 @@ export interface Choice {
 }
 
 /** Decides which sets are checked. Fails when that is none, because an empty check would look like a clean one. */
-export function chooseSets({ sets, traces }: ProjectScan, wanted: Dialect | undefined, show: (path: string) => string): Choice {
+export function chooseSets({ sets, traces, unseen }: ProjectScan, wanted: Dialect | undefined, show: (path: string) => string): Choice {
   const found = sets.filter((s) => s.files.length > 0);
+  const missed = [
+    ...unseen.slice(0, MAX_NOTES).map((u) => `${show(u.path)} was not searched: ${u.why === 'link' ? 'symbolic links are not followed' : 'it cannot be read'}.`),
+    ...(unseen.length > MAX_NOTES ? [`${unseen.length - MAX_NOTES} more directories were not searched.`] : []),
+  ];
   if (found.length === 0) {
     const tool = [...traces][0];
     const create = { Prisma: 'Create them with "prisma migrate dev --create-only" ("prisma db push" writes none).', Drizzle: 'Create them with "drizzle-kit generate" ("drizzle-kit push" writes none).' };
     throw new LintFailure(
-      tool || sets.length > 0
+      (tool || sets.length > 0
         ? `Found ${tool ?? sets[0]!.tool}, but no migrations. ${create[tool ?? sets[0]!.tool]}`
-        : `No migrations of Prisma or Drizzle found. ${SKIPPED_NOTE} For other .sql files use the lint command.`,
+        : `No migrations of Prisma or Drizzle found. ${SKIPPED_NOTE} For other .sql files use the lint command.`) + missed.map((m) => ` ${m}`).join(''),
     );
   }
-  const skipped: string[] = [];
+  const skipped: string[] = [...missed];
   const usable: Choice['sets'] = [];
   for (const set of found) {
     const what = `${set.tool} in ${show(set.directory)}`;

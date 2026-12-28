@@ -46,6 +46,8 @@ export interface Server {
   given: boolean;
 }
 
+const BREAKPOINT = '--> statement-breakpoint';
+
 /**
  * Splits a file into statements. Knows about strings, quoted identifiers,
  * comments, dollar quoting, MySQL executable comments, DELIMITER, Drizzle
@@ -108,7 +110,7 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
 
     // Line comments. MySQL needs a space or control character after "--".
     const dashes = c === '-' && next === '-';
-    const breakpoint = dashes && sql.startsWith('--> statement-breakpoint', i);
+    const breakpoint = dashes && sql.startsWith(BREAKPOINT, i);
     if (
       (dashes && (!mysql || breakpoint || i + 2 >= n || /[\u0000-\u0020\u007f]/.test(sql[i + 2]!))) ||
       (mysql && c === '#')
@@ -116,9 +118,16 @@ export function lex(sql: string, dialect: Dialect, server?: Server): LexResult {
       // PostgreSQL also ends a comment at a bare carriage return. MySQL does not.
       const eol = mysql ? /\n/g : /[\r\n]/g;
       eol.lastIndex = i;
-      const end = eol.exec(sql)?.index ?? n;
-      comments.push({ start: i, end, text: sql.slice(i + (c === '#' ? 1 : 2), end).trim() });
-      if (breakpoint) flush();
+      let end = eol.exec(sql)?.index ?? n;
+      // Drizzle splits the file wherever this text stands, also in a comment, and runs what follows it.
+      // In a string or block comment the server refuses the part before it, so nothing after it runs.
+      const marker = sql.slice(i, end).indexOf(BREAKPOINT);
+      if (marker >= 0) end = i + marker;
+      if (end > i) comments.push({ start: i, end, text: sql.slice(i + (c === '#' ? 1 : 2), end).trim() });
+      if (marker >= 0) {
+        flush();
+        end += BREAKPOINT.length;
+      }
       i = end;
       continue;
     }

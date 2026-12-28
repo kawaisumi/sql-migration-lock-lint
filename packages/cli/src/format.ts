@@ -8,9 +8,13 @@ export interface FileResult extends LintResult {
 export type Format = 'text' | 'json' | 'sarif';
 
 export function format(results: FileResult[], kind: Format, color: boolean): string {
-  if (kind === 'json') return `${JSON.stringify(toJson(results), null, 2)}\n`;
-  if (kind === 'sarif') return `${JSON.stringify(toSarif(results), null, 2)}\n`;
-  return toText(results, color);
+  if (kind === 'text') return defuse(toText(results, color));
+  return `${JSON.stringify(kind === 'json' ? toJson(results) : toSarif(results), null, 2).replaceAll('##[', '##\\u005b')}\n`;
+}
+
+/** GitHub Actions reads "##[name]" as a command, anywhere in a line of the log. */
+export function defuse(text: string): string {
+  return text.replaceAll('##[', '# #[');
 }
 
 function count(results: FileResult[], severity: Diagnostic['severity']): number {
@@ -21,7 +25,8 @@ function toJson(results: FileResult[]): object {
   return {
     tool: 'sql-migration-lock-lint',
     toolVersion: pkg.version,
-    summary: { verdict: worstVerdict(results.map((r) => r.verdict)), files: results.length, error: count(results, 'error'), warning: count(results, 'warning'), info: count(results, 'info') },
+    // Without any file there is nothing that could be safe.
+    summary: { verdict: results.length === 0 ? null : worstVerdict(results.map((r) => r.verdict)), files: results.length, error: count(results, 'error'), warning: count(results, 'warning'), info: count(results, 'info') },
     results,
   };
 }
@@ -54,6 +59,7 @@ function toText(results: FileResult[], color: boolean): string {
     }
   }
   const files = results.length;
+  if (files === 0) return 'Nothing to check.\n';
   const statements = results.reduce((n, r) => n + r.statements, 0);
   const [errors, warnings, infos] = [count(results, 'error'), count(results, 'warning'), count(results, 'info')];
   const checked = `${files} file${files === 1 ? '' : 's'}, ${statements} statement${statements === 1 ? '' : 's'} checked`;

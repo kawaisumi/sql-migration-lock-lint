@@ -73,3 +73,5 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - A clause such as `ALGORITHM=INPLACE` counts for the whole `ALTER TABLE`. Prisma puts all changes of a table into one, so suggested SQL has to fit every action in it (`allActionsTake`).
 - What a generator writes is learned from files that it really generated (`packages/core/test/projects`), not from its documentation. Prisma 8 no longer writes `.sql` files.
 - A migration folder may be called `tear_down`. Only `down.sql` and a folder `down` undo something.
+- Drizzle splits a file at every `--> statement-breakpoint`, also inside a `--` comment, and runs the rest of the line. What a tool runs decides, not what SQL calls a comment (0017).
+- A recognized directory never ends the search below it, and "nothing was checked" never gets a verdict. Both once hid a `DROP TABLE` (`project.test.ts`, "attack test before the release").

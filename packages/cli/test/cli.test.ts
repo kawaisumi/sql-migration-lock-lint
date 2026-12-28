@@ -251,14 +251,14 @@ describe('check: Prisma and Drizzle without any path', () => {
 
   it('--only takes the output of git, also from a directory below the repository', () => {
     copy('drizzle-postgresql', 'web');
-    const list = 'web/drizzle/0001_change.sql\nweb/drizzle/meta/_journal.json\n';
+    const list = 'web/drizzle/0002_dropbody.sql\nweb/drizzle/meta/_journal.json\n';
     const r = run(['--only', '-', ...JSON_OUT], list);
-    expect(files(r)).toEqual(['web/drizzle/0001_change.sql']);
+    expect(files(r)).toEqual(['web/drizzle/0002_dropbody.sql']);
     expect(r.stderr).toContain('checking 1 of 3 migrations');
     file('changed.txt', list.replaceAll('\n', '\0'));
-    expect(files(run(['--only', 'changed.txt', ...JSON_OUT]))).toEqual(['web/drizzle/0001_change.sql']);
+    expect(files(run(['--only', 'changed.txt', ...JSON_OUT]))).toEqual(['web/drizzle/0002_dropbody.sql']);
     const below = spawnSync(process.execPath, [MAIN, '--only', '../changed.txt', ...JSON_OUT], { cwd: join(cwd, 'web'), encoding: 'utf8' });
-    expect(files(below)).toEqual(['drizzle/0001_change.sql']);
+    expect(files(below)).toEqual(['drizzle/0002_dropbody.sql']);
   });
 
   it('--only without a migration is fine, and says so', () => {
@@ -268,7 +268,7 @@ describe('check: Prisma and Drizzle without any path', () => {
     const r = run(['--only', '-'], 'src/a.ts\nsql/report.sql\n');
     expect(r.status).toBe(0);
     expect(r.stderr).toContain('names no migration');
-    expect(r.stderr).toContain('Not checked, because Prisma and Drizzle do not run them: sql/report.sql');
+    expect(r.stderr).toContain('is there: sql/report.sql');
     expect(run(['--only', '-', '--format', 'sarif'], '').status).toBe(0);
   });
 
@@ -278,6 +278,60 @@ describe('check: Prisma and Drizzle without any path', () => {
     expect(run(['--only', '-'], '"db/migrations/\\303\\251/migration.sql"\n').stderr).toContain('git diff -z');
     expect(run(['--only', 'missing.txt']).status).toBe(2);
     expect(run(['--only', '-', '--last', '1'], '').status).toBe(2);
+  });
+
+  it('--only: 0 files are not "safe"', () => {
+    copy('prisma-7');
+    file('a.ts', '');
+    const r = run(['--only', '-', ...JSON_OUT], 'a.ts\n');
+    expect(JSON.parse(r.stdout)).toMatchObject({ summary: { verdict: null, files: 0 }, results: [] });
+    expect(run(['--only', '-'], 'a.ts\n').stdout).toBe('Nothing to check.\n');
+  });
+
+  it('--only: a changed migration that was not found is a finding, except in another project or database', () => {
+    copy('prisma-7', 'a');
+    copy('prisma-7', 'a/build/x');
+    copy('drizzle-postgresql', 'a/.hidden');
+    copy('prisma-7', 'b');
+    copy('drizzle-mysql', 'a/my');
+    const list = (path: string): { status: number | null; stdout: string } => run(['check', 'a', '-d', 'postgres', '--only', '-'], `${path}\n`);
+    for (const path of ['a/build/x/db/migrations/20261227151546_init/migration.sql', 'a/.hidden/drizzle/0001_change.sql']) {
+      expect(list(path).status, path).toBe(1);
+      expect(list(path).stdout, path).toContain('This file was not checked.');
+    }
+    for (const path of ['b/db/migrations/20261227151546_init/migration.sql', 'a/my/drizzle/0001_change.sql']) expect(list(path), path).toMatchObject({ status: 0, stdout: 'Nothing to check.\n' });
+  });
+
+  it('--only: a directory behind a link, and an old file with a new journal entry', () => {
+    copy('drizzle-postgresql', 'real');
+    symlinkSync('real', join(cwd, 'link'));
+    expect(run(['check', 'link', '--only', '-'], 'real/drizzle/0002_dropbody.sql\n').stdout).toContain('sql/data-loss');
+    file('real/drizzle/0000_old.sql', 'DROP TABLE users;');
+    const journal = JSON.parse(readFileSync(join(cwd, 'real/drizzle/meta/_journal.json'), 'utf8'));
+    journal.entries.splice(1, 0, { idx: 3, when: 1e14, tag: '0000_old' });
+    file('real/drizzle/meta/_journal.json', JSON.stringify(journal));
+    for (const list of ['real/drizzle/meta/_journal.json\n', 'real/drizzle/meta/_journal.json\nreal/drizzle/0002_dropbody.sql\n']) {
+      expect(files(run(['check', 'real', '--only', '-', ...JSON_OUT], list)), list).toContain('real/drizzle/0000_old.sql');
+    }
+  });
+
+  it('names what was not searched, and which rules are off', () => {
+    copy('prisma-7', 'a');
+    copy('prisma-7', '.real');
+    symlinkSync('../.real/db', join(cwd, 'a/other'));
+    file('.locklintrc.json', '{ "rules": { "sql/data-loss": ["off", {}] } }');
+    const { stderr } = run([]);
+    expect(stderr).toContain('a/other was not searched: symbolic links are not followed.');
+    expect(stderr).toContain('Rules that the configuration switches off: sql/data-loss');
+  });
+
+  it('a name cannot give a command to GitHub Actions', () => {
+    for (const format of ['text', 'json', 'sarif']) {
+      const r = run(['lint', '-d', 'postgres', '--format', format], 'DROP TABLE "##[add-mask]e";');
+      expect(r.stdout).toContain('add-mask');
+      expect(r.stdout, format).not.toContain('##[');
+      if (format === 'json') expect(JSON.stringify(JSON.parse(r.stdout))).toContain('##[add-mask]');
+    }
   });
 
   it('uses the configuration, also one next to the project', () => {
