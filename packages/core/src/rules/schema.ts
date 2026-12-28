@@ -212,6 +212,7 @@ export const requiredColumnWithoutDefault: Rule = {
   },
   check(stmt, ctx) {
     const mysql = stmt.dialect === 'mysql';
+    const moreThanType = stmt.tokens.some((t) => MORE_THAN_TYPE.test(t.text));
     return stmt.ops.flatMap((op): Finding[] => {
       if (op.op !== 'add_column' || !op.type || ctx.isNewTable(op.table)) return [];
       const { type } = op;
@@ -232,7 +233,7 @@ export const requiredColumnWithoutDefault: Rule = {
             steps: [
               `If one value fits every existing row, add DEFAULT <value> to the column. ${mysql ? 'A constant or CURRENT_TIMESTAMP keeps it INSTANT.' : 'A constant or now() does not rewrite the table.'} In a Prisma schema that is @default(...), for example @default(now()) next to @updatedAt.`,
               'Otherwise follow template, with each statement in a migration or transaction of its own. Before the last step, deploy code that always writes the column.',
-              ...(stmt.tokens.some((t) => MORE_THAN_TYPE.test(t.text)) ? ['template has the type only. Take over the rest of the definition, such as COLLATE, COMMENT, CHECK or REFERENCES.'] : []),
+              ...(moreThanType ? ['template has the type only. Take over the rest of the definition, such as COLLATE, COMMENT, CHECK or REFERENCES.'] : []),
               'Only if the table is empty everywhere, add: -- lock-lint-ignore sql/required-column-without-default: <how you know that it is empty>',
             ],
             template: nullableFirst(op.table, op.column, renderType(type, stmt.dialect), stmt.dialect, ctx),

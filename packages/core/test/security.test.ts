@@ -80,6 +80,7 @@ describe('hostile input ends quickly', () => {
     'null safe': 'SELECT 1 <=> '.repeat(500) + '1',
     semicolons: 'SELECT 1;'.repeat(5000),
     'alter actions': `ALTER TABLE t ${Array(5000).fill('ADD COLUMN a INT AFTER b').join(', ')}`,
+    'required columns': `ALTER TABLE t ${Array(5000).fill('ADD COLUMN a DATE NOT NULL').join(', ')}`,
     'ignore comments': '-- lock-lint-ignore sql/dml-without-where: x\nDELETE FROM t;\n'.repeat(3000),
     'index hints': `SELECT * FROM t ${'USE INDEX (a) '.repeat(5000)}`,
   };
