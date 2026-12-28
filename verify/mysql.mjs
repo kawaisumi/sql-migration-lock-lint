@@ -5,13 +5,14 @@
  *  - a statement without a clause that rebuilds the table gets at least a
  *    warning, and one that blocks writes gets an error that says so
  *  - every SQL suggestion runs on the server
+ *  - a required column that the server refuses for a table with rows is reported
  * This is repeated for tables whose state changes the answer: a FULLTEXT or
  * functional index, compression, partitions, used up row versions.
  *
  * node verify/mysql.mjs [version ...]
  */
 import { initialize, lint, SchemaHistory } from '../packages/core/dist/index.js';
-import { docker, inBatches, MYSQL, withContainer } from './docker.mjs';
+import { docker, fillTemplate, inBatches, MYSQL, withContainer } from './docker.mjs';
 
 const VERSIONS = ['8.0.11', '8.0.12', '8.0.20', '8.0.28', '8.0.29', '8.0.30', '8.0.36', '8.4.8', '8.4.9', '9.0', '9.1', '9.7.1'];
 
@@ -145,6 +146,12 @@ function tables(version) {
   ];
 }
 
+/** Type and a value for it, added as NOT NULL without a default to a table with rows. */
+const REQUIRED = [
+  ['DATE', 'NOW()'], ['DATETIME', 'NOW()'], ['DATETIME(3)', 'NOW(3)'], ['TIMESTAMP', 'NOW()'], ['TIME', 'NOW()'], ['YEAR', '2026'], ['INT', '1'], ['DECIMAL(5,2)', '1'],
+  ['VARCHAR(10)', "'x'"], ['TEXT', "'x'"], ['JSON', "'{}'"], ["ENUM('p','q')", "'p'"], ['GEOMETRY', 'POINT(1, 1)'], ['POINT', 'POINT(1, 1)'],
+];
+const REQUIRED_RULE = 'sql/required-column-without-default';
 const CLAUSES = [['ALGORITHM=INSTANT'], ['ALGORITHM=INSTANT', 'LOCK=NONE'], ['ALGORITHM=INPLACE', 'LOCK=NONE'], ['LOCK=NONE']];
 const DDL_RULES = /^mysql\/|PARSE_ERROR|UNCHECKED_STATEMENT/;
 
@@ -237,6 +244,29 @@ function check(version, name) {
       if (blocks !== errors.some((d) => d.lockImpact.blocksWrites)) problem(blocks ? 'blocks writes' : 'can run without blocking writes');
     }
   });
+  for (const [type, value] of REQUIRED) {
+    for (const rest of ['', ' AFTER id', ', ADD COLUMN y INT', ', ADD INDEX i (a)', ', ALGORITHM=INSTANT', ', ALGORITHM=INPLACE, LOCK=NONE']) {
+      if (rest.includes('INSTANT') && !atLeast(version, 12)) continue;
+      const sql = `ALTER TABLE t ADD COLUMN z ${type} NOT NULL${rest};`;
+      const server = (text) => {
+        const r = docker(['exec', '-i', name, 'mysql', '-uroot', '-h127.0.0.1', 'v'], `${setup(CREATE_T)}\n${text}`);
+        return r.status === 0 ? undefined : r.stderr.trim();
+      };
+      const history = new SchemaHistory();
+      lint(CREATE_U + CREATE_T, { dialect: 'mysql', version, history });
+      const { diagnostics } = lint(sql, { dialect: 'mysql', version, history });
+      const refused = server(sql);
+      const found = diagnostics.find((d) => d.ruleId === REQUIRED_RULE);
+      checks++;
+      if (Boolean(refused) !== Boolean(found)) problems.push(`${sql}\n    server: ${refused ?? 'accepted'}\n    linter: ${found ? 'reported' : 'not reported'}`);
+      const suggested = diagnostics.flatMap((d) => [d.safeRewriteGuide.sql ?? [], d === found && rest === '' ? fillTemplate(d.safeRewriteGuide.template, value) : []].flat());
+      for (const fix of suggested) {
+        checks++;
+        const failure = server(fix);
+        if (failure) problems.push(`guide for ${sql} ${fix}\n    server: ${failure}`);
+      }
+    }
+  }
   return { checks, problems };
 }
 

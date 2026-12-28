@@ -1,5 +1,8 @@
 import type { DdlOp, Dialect, LockImpact, Statement } from '../types.js';
-import { displayName } from '../sql-text.js';
+import { hasNoImplicitDefault } from '../mysql-online-ddl.js';
+import { displayName, quoteName, renderType } from '../sql-text.js';
+import { bestAddColumnClause, INPLACE } from './mysql.js';
+import { constraintName } from './postgres.js';
 import type { Finding, Rule, RuleContext, RuleDoc } from './types.js';
 
 const BOTH: readonly Dialect[] = ['mysql', 'postgres'];
@@ -170,3 +173,95 @@ export const breakingRename: Rule = {
     });
   },
 };
+
+// ------------------------------------------------------------------ 19
+
+export const requiredColumnWithoutDefault: Rule = {
+  id: 'sql/required-column-without-default',
+  dialects: BOTH,
+  severity: 'error',
+  docs: {
+    postgres: {
+      title: 'A new NOT NULL column without a default fails when the table has rows',
+      why: 'The existing rows would hold NULL, so PostgreSQL rejects the statement. On an empty development database it works, and the deployment fails. Prisma then refuses every later migration until the failed one is resolved.',
+      versionNotes: [
+        'Applies to every version. DEFAULT NULL counts as no default.',
+        'Not reported for tables that the same file created, and for serial, identity and generated columns.',
+        'Prisma writes such a statement for a required field without @default, which includes @updatedAt.',
+      ],
+      unsafe: 'ALTER TABLE users ADD COLUMN updated_at timestamptz NOT NULL;',
+      safe: 'ALTER TABLE users ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();',
+      references: ['https://www.postgresql.org/docs/current/sql-altertable.html'],
+    },
+    mysql: {
+      title: 'A new NOT NULL date or spatial column without a default fails when the table has rows',
+      why: "MySQL fills existing rows with an implicit default. For DATE and DATETIME that is '0000-00-00', which the default sql_mode rejects (error 1292), and spatial types have none (error 1138). On an empty development database the statement works, and the deployment fails. Prisma then refuses every later migration until the failed one is resolved.",
+      versionNotes: [
+        'Applies to every 8.x release. ALGORITHM=INSTANT is refused even for an empty table (error 1845).',
+        "Other types, TIMESTAMP included, silently get 0 or '' in the existing rows.",
+        'Not reported for tables that the same file created.',
+        'Prisma writes such a statement for a required DateTime field without @default, which includes @updatedAt.',
+      ],
+      unsafe: 'ALTER TABLE users ADD COLUMN updated_at DATETIME(3) NOT NULL;',
+      safe: 'ALTER TABLE users ADD COLUMN updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), ALGORITHM=INSTANT;',
+      references: ['https://dev.mysql.com/doc/refman/8.0/en/data-type-defaults.html', 'https://dev.mysql.com/doc/refman/8.0/en/sql-mode.html#sqlmode_no_zero_date'],
+    },
+  },
+  check(stmt, ctx) {
+    const mysql = stmt.dialect === 'mysql';
+    return stmt.ops.flatMap((op): Finding[] => {
+      if (op.op !== 'add_column' || !op.type || ctx.isNewTable(op.table)) return [];
+      const { type } = op;
+      const fails = mysql ? hasNoImplicitDefault(type) : type.notNull && !type.hasDefault && !type.generated && !type.autoIncrement;
+      if (!fails) return [];
+      const target = `${displayName(op.table)}.${displayName(op.column)}`;
+      return [
+        {
+          offset: op.offset,
+          table: op.table,
+          message: `Adding ${target} as NOT NULL without a default fails when the table has rows.`,
+          reason: mysql
+            ? 'MySQL has no valid value for the existing rows, so it rejects the statement. Prisma then also stops every later migration.'
+            : 'The existing rows would hold NULL, so PostgreSQL rejects the statement. Prisma then also stops every later migration.',
+          lockImpact: { ...SHORT_LOCK, level: 'NONE', summary: 'The server rejects the statement when the table has rows, so nothing is locked but the migration fails.' },
+          safeRewriteGuide: {
+            summary: 'Give the column a default, or add it as nullable, fill it, and make it required last.',
+            steps: [
+              `If one value fits every existing row, add DEFAULT <value> to the column. ${mysql ? 'A constant or CURRENT_TIMESTAMP keeps it INSTANT.' : 'A constant or now() does not rewrite the table.'} In a Prisma schema that is @default(...), for example @default(now()) next to @updatedAt.`,
+              'Otherwise follow template, with each statement in a migration or transaction of its own. Before the last step, deploy code that always writes the column.',
+              'Only if the table is empty everywhere, add: -- lock-lint-ignore sql/required-column-without-default: <how you know that it is empty>',
+            ],
+            template: nullableFirst(op.table, op.column, renderType(type, stmt.dialect), stmt.dialect, ctx),
+          },
+        },
+      ];
+    });
+  },
+};
+
+/** verify/ runs this on tables with rows. */
+function nullableFirst(tableName: string, columnName: string, type: string, dialect: Dialect, ctx: RuleContext): string {
+  const table = quoteName(tableName, dialect);
+  const column = quoteName(columnName, dialect);
+  const fill = [
+    '-- repeat for each range of keys, and commit after each one:',
+    `UPDATE ${table} SET ${column} = <value> WHERE ${column} IS NULL AND <primary key> BETWEEN <first id> AND <last id>;`,
+  ];
+  if (dialect === 'mysql') {
+    return [
+      `ALTER TABLE ${table} ADD COLUMN ${column} ${type} NULL, ${bestAddColumnClause(ctx)};`,
+      ...fill,
+      `ALTER TABLE ${table} MODIFY COLUMN ${column} ${type} NOT NULL, ${INPLACE};`,
+    ].join('\n');
+  }
+  const check = constraintName(tableName, columnName);
+  return [
+    "SET lock_timeout = '5s';",
+    `ALTER TABLE ${table} ADD COLUMN ${column} ${type};`,
+    ...fill,
+    `ALTER TABLE ${table} ADD CONSTRAINT ${check} CHECK (${column} IS NOT NULL) NOT VALID;`,
+    `ALTER TABLE ${table} VALIDATE CONSTRAINT ${check};`,
+    `ALTER TABLE ${table} ALTER COLUMN ${column} SET NOT NULL;`,
+    `ALTER TABLE ${table} DROP CONSTRAINT ${check};`,
+  ].join('\n');
+}

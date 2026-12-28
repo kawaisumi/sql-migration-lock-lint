@@ -765,3 +765,19 @@ describe('MySQL: one action decides for the whole ALTER TABLE', () => {
     expect(() => lint('SELECT 1;', { dialect: 'mysql', version: '16' })).toThrow('MySQL 16 does not exist');
   });
 });
+
+describe('a required column that MySQL refuses for a table with rows', () => {
+  const found = (sql: string, version = '8.0.36') => lint(sql, { dialect: 'mysql', version }).diagnostics;
+  it.each(['', ' AFTER id', ', ADD COLUMN y INT AFTER id', ', DROP COLUMN x', ', ADD INDEX i (a)'])('no suggested sql repeats it: %s', (rest) => {
+    for (const version of ['8.0.11', '8.0.28', '8.0.29', '8.0.36']) {
+      const diagnostics = found(`ALTER TABLE t ADD COLUMN d DATETIME NOT NULL${rest};`, version);
+      expect(diagnostics[0]!.ruleId).toBe('sql/required-column-without-default');
+      expect(diagnostics.map((d) => d.safeRewriteGuide.sql).filter(Boolean), version).toEqual([]);
+    }
+  });
+  it('is one finding, and its template keeps the table online', () => {
+    const diagnostics = found('ALTER TABLE t ADD COLUMN d DATETIME(3) NOT NULL;');
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]!.safeRewriteGuide.template).toContain('ADD COLUMN d DATETIME(3) NULL, ALGORITHM=INSTANT;');
+  });
+});

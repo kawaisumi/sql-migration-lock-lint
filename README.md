@@ -105,13 +105,14 @@ jobs:
         with:
           node-version: 24
       - run: git diff -z --name-only --diff-filter=d HEAD^1 > "$RUNNER_TEMP/changed"
-      # Set your server version here or in .locklintrc.json. Many answers depend on it.
-      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed" --version 8.0.36
+      # Many answers depend on the server version, so add yours: --version 8.0.36 (MySQL) or --version 16 (PostgreSQL).
+      # Without it the oldest supported release is assumed.
+      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed"
 ```
 
 A repository that needs more than one version, or that is not at the root, can have a `.locklintrc.json` next to each project and one `run` line with its directory for each.
 
-Any other CI needs the same two commands. In GitLab, for example, with `GIT_DEPTH: 0`:
+Any other CI needs the same two commands, with your `--version` added. In GitLab, for example, with `GIT_DEPTH: 0`:
 
 ```yaml
 lock-lint:
@@ -120,13 +121,13 @@ lock-lint:
   rules: [{ if: $CI_MERGE_REQUEST_IID }]
   script:
     - git diff -z --name-only --diff-filter=d "$CI_MERGE_REQUEST_DIFF_BASE_SHA" > /tmp/changed
-    - npx --yes sql-migration-lock-lint@0.1.0 --only /tmp/changed --version 8.0.36
+    - npx --yes sql-migration-lock-lint@0.1.0 --only /tmp/changed
 ```
 
 To show the findings in the pull request, write SARIF and upload it. This needs GitHub Code Scanning and `security-events: write`:
 
 ```yaml
-      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed" --version 8.0.36 --format sarif > lock-lint.sarif
+      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed" --format sarif > lock-lint.sarif
       - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
@@ -163,7 +164,7 @@ Without `--version` the oldest supported release is assumed (MySQL 8.0.0, Postgr
 
 ### Transactions (PostgreSQL)
 
-A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. For Prisma and Drizzle this is known. For other tools, tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
+A lock lasts until `COMMIT`, so an instant `ALTER TABLE` blocks the table for as long as a slow statement after it in the same transaction runs. Most migration tools wrap each file in a transaction without writing `BEGIN`. For Prisma and Drizzle this is known, also for a single file, stdin and `lint_sql` in a project that uses them. For SQL that you run by hand there, add `--no-single-transaction`. For other tools, tell the linter with `--single-transaction`, or `"singleTransaction": true` in the configuration. With `false` it knows that there is none. Without the setting it only gives a hint.
 
 A file that opts out is recognized by the comments of goose, dbmate, sql-migrate and Atlas, or by `-- lock-lint-no-transaction`. If the setting says `true` and a comment says otherwise, a lock that would last is still listed and the verdict is `acknowledged`.
 
@@ -221,6 +222,7 @@ A line such as this in `CLAUDE.md` or `AGENTS.md` makes agents use it:
 | `pg/alter-column-type-rewrite` | error | `ALTER COLUMN TYPE` that rewrites the table |
 | `pg/missing-lock-timeout` | warning | Blocking DDL without `lock_timeout`, or with one above 10 minutes |
 | `pg/long-lock-in-transaction` | error, warning | `VALIDATE CONSTRAINT`, a large `UPDATE` or `INSERT ... SELECT` while the same transaction holds a lock that blocks writes |
+| `sql/required-column-without-default` | error | `ADD COLUMN ... NOT NULL` without a default, which fails when the table has rows. In MySQL only date and spatial types |
 | `sql/data-loss` | warning | `DROP TABLE`, `DROP COLUMN`, `TRUNCATE`, and dropping a partition, schema or database |
 | `sql/breaking-rename` | warning | Renaming a table or column that running code still uses |
 | `sql/dml-without-where` | error | `UPDATE` / `DELETE` without a `WHERE`, or with one that is always true |

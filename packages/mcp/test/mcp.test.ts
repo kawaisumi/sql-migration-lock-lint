@@ -313,6 +313,35 @@ describe('configuration and generated migrations', () => {
     expect((await c.call('lint_sql', { sql: 'SELECT 1;', dialect: 'postgres' })).structuredContent.version).toMatch(/^14/);
   });
 
+  it('lint_sql and lint_migration_file agree about the same SQL', async () => {
+    const orm = mkdtempSync(join(tmpdir(), 'lock-lint-mcp-same-'));
+    cpSync(join(PROJECTS, 'prisma-6-postgresql'), orm, { recursive: true });
+    const own = new Client(orm);
+    await own.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
+    own.notify('notifications/initialized');
+    const verdicts = async (sql: string): Promise<string[]> => {
+      const path = 'prisma/migrations/20261229000000_same/migration.sql';
+      mkdirSync(join(orm, path, '..'), { recursive: true });
+      writeFileSync(join(orm, path), sql);
+      writeFileSync(join(orm, 'draft.sql'), sql);
+      const calls = [own.call('lint_sql', { sql }), own.call('lint_migration_file', { path }), own.call('lint_migration_file', { last: 1 }), own.call('lint_migration_file', { path: 'draft.sql' })];
+      return (await Promise.all(calls)).map((r) => r.structuredContent.verdict);
+    };
+    try {
+      const index = "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY b ON t (a);";
+      expect(await verdicts(index)).toEqual(Array(4).fill('unsafe'));
+      expect(await verdicts("SET lock_timeout = '5s'; ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID; ALTER TABLE t VALIDATE CONSTRAINT c;")).toEqual(Array(4).fill('unsafe'));
+      expect(await verdicts('CREATE INDEX CONCURRENTLY b ON t (a);')).toEqual(Array(4).fill('safe'));
+      expect((await own.call('lint_sql', { sql: index })).structuredContent.runBy).toEqual(['Prisma']);
+      const byHand = (await own.call('lint_sql', { sql: index, singleTransaction: false })).structuredContent;
+      expect(byHand.verdict).toBe('safe');
+      expect(byHand.runBy).toBeUndefined();
+    } finally {
+      own.process.kill();
+      rmSync(orm, { recursive: true });
+    }
+  });
+
   it('CLI and MCP agree about singleTransaction', async () => {
     config({ dialect: 'postgres', version: '16', singleTransaction: true });
     const sql = "SET lock_timeout = '5s'; ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT VALID; ALTER TABLE t VALIDATE CONSTRAINT c;";

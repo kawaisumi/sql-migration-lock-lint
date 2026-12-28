@@ -4,7 +4,7 @@ import { notChecked } from '../engine.js';
 import type { SourceFile } from '../run.js';
 import type { Diagnostic, Dialect, LintResult, Runner } from '../types.js';
 import { readSqlText } from './files.js';
-import { LintFailure } from './host.js';
+import { LintFailure, type EngineHost, type LintRequest } from './host.js';
 
 /**
  * Finds the migrations of Prisma and Drizzle by the files that these tools
@@ -404,6 +404,40 @@ export function finishResult(result: LintResult, { lines, problems }: LoadedMigr
     diagnostics: [...problems.map(notChecked), ...moved],
     ignored: lines ? result.ignored.map((i) => ({ ...i, line: line(i.line) })) : result.ignored,
   };
+}
+
+/** A tool of the project that runs SQL in a way of its own. */
+export interface RunBy {
+  tool: MigrationTool;
+  runner: Runner;
+}
+
+/**
+ * How the project runs SQL that is not checked as one of its migrations. A file
+ * of a recognized set is run by the tool of that set. For anything else, each tool
+ * of the project may be the one, so all of them count.
+ */
+export function runsOf(scan: ProjectScan, dialect: Dialect, path?: string): RunBy[] {
+  if (dialect !== 'postgres') return [];
+  const sets = scan.sets.filter((s) => s.unsupported === undefined && (s.dialect ?? dialect) === dialect);
+  const own = path === undefined ? [] : sets.filter((s) => s.files.some((f) => f.path === path));
+  const runs = new Map((own.length > 0 ? own : sets).map((s) => [s.runner, { tool: s.tool, runner: s.runner }]));
+  return [...runs.values()];
+}
+
+const RANK: Record<LintResult['verdict'], number> = { safe: 0, acknowledged: 1, unchecked: 2, unsafe: 3 };
+
+/** Checks files once for each way to run them, and keeps the worst answer for each one. runs: for each file that is reported. */
+export async function lintAsRun(engine: Pick<EngineHost, 'lint'>, request: LintRequest, runs: RunBy[][]): Promise<LintResult[]> {
+  const runners = [...new Set(runs.flatMap((r) => r.map((x) => x.runner)))];
+  if (runners.length === 0) return engine.lint(request);
+  const plain = runs.some((r) => r.length === 0) ? await engine.lint(request) : [];
+  const linted = new Map<Runner, LintResult[]>();
+  for (const runner of runners) linted.set(runner, await engine.lint({ ...request, options: { ...request.options, runner } }));
+  return runs.map((own, i) => {
+    const results = own.length === 0 ? [plain[i]!] : own.map((r) => linted.get(r.runner)![i]!);
+    return results.reduce((a, b) => (RANK[b.verdict] > RANK[a.verdict] ? b : a));
+  });
 }
 
 const MAX_NOTES = 10;

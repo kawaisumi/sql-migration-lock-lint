@@ -877,6 +877,13 @@ function collectAlterCommand(cmd: AstNode, table: string, ctx: Ctx, clause: Toke
   locks.push({ table, lock, what: 'ALTER TABLE' });
 }
 
+/** NULL, also with a cast. As a default it is the same as none. */
+function isNullConstant(expr: unknown): boolean {
+  if (!isNode(expr)) return false;
+  if (isNode(expr.TypeCast)) return isNullConstant(expr.TypeCast.arg);
+  return isNode(expr.A_Const) && expr.A_Const.isnull === true;
+}
+
 function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[], offset: number, ifNotExists: boolean): void {
   const { ops } = ctx.stmt;
   const column = String(def.colname);
@@ -886,7 +893,7 @@ function collectAddColumn(def: AstNode, table: string, ctx: Ctx, clause: Token[]
   const defaultValue = has('CONSTR_DEFAULT');
   const serial = /^(big|small)?serial$/.test(type.base);
   if (has('CONSTR_NOTNULL') || has('CONSTR_PRIMARY')) type.notNull = true;
-  if (defaultValue) type.hasDefault = true;
+  if (defaultValue && !isNullConstant(defaultValue.raw_expr)) type.hasDefault = true;
   if (serial || has('CONSTR_IDENTITY')) type.autoIncrement = true;
   const generated = has('CONSTR_GENERATED');
   if (generated) type.generated = generated.generated_kind === 'v' ? 'VIRTUAL' : 'STORED';

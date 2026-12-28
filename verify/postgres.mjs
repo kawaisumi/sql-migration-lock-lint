@@ -1,12 +1,12 @@
 /*
  * Compares the linter with real PostgreSQL servers: table rewrites, scans of
- * the table under a lock that blocks writes, lock levels, and whether every SQL
- * suggestion runs.
+ * the table under a lock that blocks writes, lock levels, required columns that
+ * a table with rows refuses, and whether every SQL suggestion runs.
  *
  * node verify/postgres.mjs [version ...]
  */
 import { initialize, lint, SchemaHistory } from '../packages/core/dist/index.js';
-import { docker, inBatches, POSTGRES, withContainer } from './docker.mjs';
+import { docker, fillTemplate, inBatches, POSTGRES, withContainer } from './docker.mjs';
 
 const VERSIONS = ['14', '15', '16', '17', '18'];
 const CREATE = `CREATE TABLE u (id int PRIMARY KEY);
@@ -110,6 +110,11 @@ const ONE_QUERY = [
   'DROP INDEX CONCURRENTLY ta',
   'DROP INDEX CONCURRENTLY ta; SELECT 1',
 ];
+/** Added to a table with rows, with a value to fill the column. */
+const REQUIRED = [
+  ['timestamp(3) NOT NULL', 'now()'], ['int NOT NULL', '1'], ['int NOT NULL DEFAULT NULL', '1'], ['int NOT NULL DEFAULT NULL::int', '1'], ['int NOT NULL DEFAULT 1'], ['int'], ['int DEFAULT NULL'],
+  ['timestamptz NOT NULL DEFAULT now()'], ['serial NOT NULL'], ['int NOT NULL GENERATED ALWAYS AS IDENTITY'], ['int NOT NULL GENERATED ALWAYS AS (id + 1) STORED'],
+];
 const BLOCKING = ['AccessExclusiveLock', 'ShareRowExclusiveLock'];
 
 const PROBE = `CREATE OR REPLACE FUNCTION probe(q text) RETURNS text LANGUAGE plpgsql AS $$
@@ -184,6 +189,21 @@ function check(version, name) {
     const run = docker(['exec', name, 'psql', '-U', 'postgres', '-qAt', '-v', 'ON_ERROR_STOP=1', '-c', sql]);
     const refused = lint(sql, { ...options(), runner: 'prisma' }).diagnostics.some((d) => d.ruleId === 'pg/require-concurrent-index' && d.severity === 'error');
     if ((run.status !== 0) !== refused) problems.push(`as one query: ${sql}\n    server: ${run.stderr.trim() || 'accepted'}\n    linter: ${refused ? 'reported' : 'not reported'}`);
+  }
+  for (const [definition, value] of REQUIRED) {
+    const sql = `ALTER TABLE t ADD COLUMN z ${definition};`;
+    const server = (text) => {
+      const r = psql(`${SETUP}\n${text}`, true);
+      return r.status === 0 ? undefined : r.stderr.trim();
+    };
+    const refused = server(sql);
+    const found = lint(sql, options()).diagnostics.find((d) => d.ruleId === 'sql/required-column-without-default');
+    checks++;
+    if (Boolean(refused) !== Boolean(found)) problems.push(`${sql}\n    server: ${refused ?? 'accepted'}\n    linter: ${found ? 'reported' : 'not reported'}`);
+    if (!found) continue;
+    checks++;
+    const failure = server(fillTemplate(found.safeRewriteGuide.template, value));
+    if (failure) problems.push(`template for ${sql}\n    server: ${failure}`);
   }
   return { checks, problems };
 }

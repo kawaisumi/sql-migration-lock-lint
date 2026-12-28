@@ -10,12 +10,14 @@ import {
   MAX_CONFIG_BYTES,
   parseConfig,
   readSqlText,
+  runsOf,
   selectMigrations,
   walkSqlFiles,
   type Config,
   type LoadedMigration,
   type MigrationSet,
   type ProjectScan,
+  type RunBy,
 } from 'sql-migration-lock-lint-core/node';
 
 export const MAX_FILE_BYTES = 2_000_000;
@@ -76,6 +78,12 @@ export class Project {
   detectDialect(): Dialect | undefined {
     const dialects = new Set(this.scan()?.sets.flatMap((s) => (s.dialect ? [s.dialect] : [])));
     return dialects.size === 1 ? [...dialects][0] : undefined;
+  }
+
+  /** The tools of the project that run SQL in a transaction of their own. name: of a file, as in the results. */
+  runsOf(dialect: Dialect, names: (string | undefined)[]): RunBy[][] {
+    const scan = this.scan();
+    return names.map((name) => (scan ? runsOf(scan, dialect, name === undefined ? undefined : join(this.base, name)) : []));
   }
 
   /** The migrations of Prisma and Drizzle in the project, or those of them that path covers. Undefined when it covers none. */

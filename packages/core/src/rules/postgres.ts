@@ -10,7 +10,7 @@ const q = (name: string): string => quoteName(name, 'postgres');
 /** <table>_<column>_<suffix>, within the 63 bytes that PostgreSQL keeps. */
 const objectName = (table: string, column: string, suffix: string): string =>
   q(`${`${table.split('.').at(-1)}_${column}`.slice(0, 63 - suffix.length)}${suffix}`);
-const constraintName = (table: string, column: string): string => objectName(table, column, '_not_null');
+export const constraintName = (table: string, column: string): string => objectName(table, column, '_not_null');
 const list = (columns: string[]): string => columns.map(q).join(', ');
 const source = (stmt: Statement, range: SourceRange | undefined): string | undefined =>
   range && renderTokens(tokensIn(stmt.tokens, range));

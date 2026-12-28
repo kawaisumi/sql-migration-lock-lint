@@ -37,6 +37,11 @@ export async function withContainer(image, options, serverArgs, ready, fn) {
   }
 }
 
+/** A template with its placeholders filled in for the tables of the checks. */
+export function fillTemplate(template, value) {
+  return template.replaceAll('<value>', value).replaceAll('<primary key>', 'id').replaceAll('<first id>', '1').replaceAll('<last id>', '1000');
+}
+
 /** A server per version is too much for a small machine to start at once. */
 export async function inBatches(items, fn, size = 4) {
   const queue = [...items];

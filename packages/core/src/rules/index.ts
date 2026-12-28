@@ -9,10 +9,12 @@ import {
   requireConcurrentIndex,
   tableRewrite,
 } from './postgres.js';
-import { breakingRename, dataLoss } from './schema.js';
+import { breakingRename, dataLoss, requiredColumnWithoutDefault } from './schema.js';
 import type { Rule } from './types.js';
 
 export const RULES: readonly Rule[] = [
+  // First, because the server rejects the statement and the MySQL rules leave out what is reported.
+  requiredColumnWithoutDefault,
   unsafeColumnTypeChange,
   addColumnPositionLock,
   dropColumnRebuild,

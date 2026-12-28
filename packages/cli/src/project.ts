@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { MAX_INPUT_LENGTH, type Dialect } from 'sql-migration-lock-lint-core';
-import { chooseSets, findMigrations, loadMigrations, selectMigrations, type LoadedMigration, type MigrationSet } from 'sql-migration-lock-lint-core/node';
+import { chooseSets, findMigrations, LintFailure, loadMigrations, runsOf, selectMigrations, type LoadedMigration, type MigrationSet, type ProjectScan, type RunBy } from 'sql-migration-lock-lint-core/node';
 import { repositoryRoot } from './config.js';
 import { displayPath, UsageError } from './files.js';
 
@@ -46,6 +46,41 @@ export function readProject(directory: string, wanted: Dialect | undefined, { on
     return { set, files: loadMigrations(files, { fileBytes: MAX_INPUT_LENGTH * 4 }, displayPath) };
   });
   return { dialect: sets[0]!.dialect, sets: chosen.filter((s) => s.files.length > 0), unknown: changed?.unknown ?? [], notes };
+}
+
+/**
+ * How the project runs the files that the lint command got (undefined: stdin).
+ * The same SQL must not get another answer there than from the check command.
+ */
+export function projectRuns(dialect: Dialect, files: (string | undefined)[]): { runs: RunBy[][]; note?: string } {
+  if (dialect !== 'postgres') return { runs: [] };
+  const scans = new Map<string, ProjectScan>();
+  const here = process.cwd();
+  const search = (roots: string[]): ProjectScan => {
+    let scan: ProjectScan = { sets: [], traces: new Set(), unseen: [] };
+    for (const root of roots) {
+      scan = scans.get(root) ?? findMigrations(root);
+      scans.set(root, scan);
+      if (scan.sets.length > 0) break;
+    }
+    return scan;
+  };
+  try {
+    const runs = files.map((file) => {
+      const path = file === undefined ? undefined : realPath(resolve(file));
+      const base = realPath(here);
+      const root = repositoryRoot(path === undefined ? base : dirname(path));
+      // Without a repository: the directory of the migrations, which is above that of a file.
+      const roots = path === undefined || path.startsWith(`${base}${sep}`) ? [base, ...(root ? [root] : [])] : [root ?? dirname(dirname(path))];
+      return runsOf(search(roots), dialect, path);
+    });
+    const tools = [...new Set(runs.flatMap((r) => r.map((x) => x.tool)))];
+    if (tools.length === 0) return { runs };
+    return { runs, note: `The project uses ${tools.join(' and ')}, so the SQL is checked as ${tools.length > 1 ? 'they run' : 'it runs'} it. For SQL that is run by hand, add --no-single-transaction.` };
+  } catch (e) {
+    if (!(e instanceof LintFailure)) throw e;
+    return { runs: [], note: `Could not find out whether Prisma or Drizzle runs this SQL in a transaction: ${e.message}` };
+  }
 }
 
 function realPath(path: string): string {

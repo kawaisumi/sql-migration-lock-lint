@@ -75,3 +75,6 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - A migration folder may be called `tear_down`. Only `down.sql` and a folder `down` undo something.
 - Drizzle splits a file at every `--> statement-breakpoint`, also inside a `--` comment, and runs the rest of the line. What a tool runs decides, not what SQL calls a comment (0017).
 - A recognized directory never ends the search below it, and "nothing was checked" never gets a verdict. Both once hid a `DROP TABLE` (`project.test.ts`, "attack test before the release").
+- The same SQL gets the same answer through every command and tool. How the project runs it counts for `lint_sql` and `lint` too, not only for migrations that were found (`runsOf`).
+- "It does not lock" is not "it works": a required column without a default fails on every table with rows. Ask for each statement whether the server accepts it when the table has rows, and run it in `verify/` on such a table.
+- An example that people copy must work for both databases as it is. No server version belongs in it.

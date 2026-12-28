@@ -10,12 +10,12 @@ import {
   type LintOptions,
   type Severity,
 } from 'sql-migration-lock-lint-core';
-import { EngineHost, finishResult, LintFailure, parseDialect, parseFailOn, type Config, type LoadedMigration } from 'sql-migration-lock-lint-core/node';
+import { EngineHost, finishResult, lintAsRun, LintFailure, parseDialect, parseFailOn, type Config, type LoadedMigration, type RunBy } from 'sql-migration-lock-lint-core/node';
 import pkg from '../package.json' with { type: 'json' };
 import { loadConfig } from './config.js';
 import { collectFiles, decode, displayPath, earlierFiles, readSqlFile, UsageError } from './files.js';
 import { defuse, format, type FileResult, type Format } from './format.js';
-import { readProject } from './project.js';
+import { projectRuns, readProject } from './project.js';
 
 /** 0: nothing at or above --fail-on, 1: findings, 2: the check itself did not run. */
 const EXIT = { ok: 0, findings: 1, usage: 2 } as const;
@@ -88,9 +88,9 @@ function checkVersion(dialect: Dialect, version: string | undefined): void {
 }
 
 /** Checks one history. Returns a result for each file that is not only context. */
-async function lintHistory(engine: EngineHost, files: LoadedMigration[], options: Omit<LintOptions, 'history'>): Promise<FileResult[]> {
+async function lintHistory(engine: EngineHost, files: LoadedMigration[], options: Omit<LintOptions, 'history'>, runs: RunBy[][] = []): Promise<FileResult[]> {
   try {
-    const linted = await engine.lint({ files: files.map(({ lines: _l, problems: _p, ...f }) => f), options });
+    const linted = await lintAsRun(engine, { files: files.map(({ lines: _l, problems: _p, ...f }) => f), options }, runs);
     const reported = files.filter((f) => !f.historyOnly);
     return linted.map((result, i) => ({ file: reported[i]!.name, ...finishResult(result, reported[i]!) }));
   } catch (e) {
@@ -128,7 +128,11 @@ async function runLint(targets: string[], flags: LintFlags & { history?: string 
     ...earlier.map((path) => ({ ...read(path), historyOnly: true })),
     ...(stdin ? [{ name: 'stdin.sql', sql: await readStdin(), problems: [] }] : files.map(read)),
   ];
-  const results = await withEngine((engine) => lintHistory(engine, sources, { ...options, dialect }));
+  // What the call or the configuration says about transactions wins.
+  const known = options.mode === 'query' || options.singleTransaction !== undefined;
+  const { runs, note } = known ? { runs: [], note: undefined } : projectRuns(dialect, stdin ? [undefined] : files);
+  if (note !== undefined) process.stderr.write(`${note}\n`);
+  const results = await withEngine((engine) => lintHistory(engine, sources, { ...options, dialect }, runs));
   for (const link of links) {
     const diagnostics = [notChecked('Symbolic links are not followed.')];
     const { version: text } = results[0] ?? { version: version ?? '' };
@@ -235,6 +239,7 @@ async function main(argv: string[]): Promise<number> {
       .option('-f, --format <format>', 'text, json or sarif', 'text')
       .option('-c, --config <path>', 'configuration file (default: nearest .locklintrc.json)')
       .option('--single-transaction', 'the migration tool runs each file in one transaction (PostgreSQL)')
+      .option('--no-single-transaction', 'the SQL is run outside of a transaction, for example by hand (PostgreSQL)')
       .option('--placeholder <name=value>', 'value for ${name} in the SQL, can be repeated', (value, all: string[]) => [...all, value], [] as string[])
       .option('--no-color', 'plain text output');
   withLintOptions(

@@ -351,6 +351,42 @@ describe('check: Prisma and Drizzle without any path', () => {
     expect(run(['rulez']).stderr).toContain('--help');
   });
 
+  it('the lint command and stdin run SQL the way the project does', () => {
+    const both = "SET lock_timeout = '5s';\nCREATE INDEX CONCURRENTLY b ON t (a);\n";
+    const lint = (...args: string[]): { status: number | null; verdict: string; stderr: string } => {
+      const r = run(['lint', '-d', 'postgres', ...JSON_OUT, ...args], both);
+      return { status: r.status, verdict: JSON.parse(r.stdout).summary.verdict, stderr: r.stderr };
+    };
+    file('draft.sql', both);
+    expect(lint('draft.sql')).toEqual({ status: 0, verdict: 'safe', stderr: '' });
+    for (const project of ['prisma-6-postgresql', 'drizzle-1-postgresql']) {
+      copy(project, 'app');
+      for (const args of [['draft.sql'], []]) expect(lint(...args), project).toMatchObject({ status: 1, verdict: 'unsafe', stderr: expect.stringContaining('--no-single-transaction') });
+      expect(lint('draft.sql', '--no-single-transaction')).toEqual({ status: 0, verdict: 'safe', stderr: '' });
+      expect(lint('draft.sql', '--mode', 'query').stderr).toBe('');
+      execFileSync('rm', ['-r', join(cwd, 'app')]);
+    }
+    // From another directory, and with a database that has no such transactions.
+    copy('prisma-6-postgresql', 'app');
+    const path = 'app/prisma/migrations/20261229000000_index/migration.sql';
+    file(path, both);
+    mkdirSync(join(cwd, 'elsewhere'));
+    const other = spawnSync(process.execPath, [MAIN, 'lint', `../${path}`, '-d', 'postgres'], { cwd: join(cwd, 'elsewhere'), encoding: 'utf8' });
+    expect(other.stdout).toContain('pg/require-concurrent-index');
+    expect(run(['lint', '-d', 'mysql'], 'SELECT 1;').stderr).toBe('');
+  });
+
+  it('a file that one tool runs is not judged by the rules of the other', () => {
+    copy('prisma-6-postgresql', 'a');
+    copy('drizzle-postgresql', 'b');
+    const alone = 'CREATE INDEX CONCURRENTLY b ON t (a);\n';
+    const path = 'a/prisma/migrations/20261229000000_index/migration.sql';
+    file(path, alone);
+    // Prisma runs a single statement without a transaction. Drizzle never does.
+    expect(run(['lint', path, '-d', 'postgres']).stdout).not.toContain('pg/require-concurrent-index');
+    expect(run(['lint', '-d', 'postgres'], alone).stdout).toContain('pg/require-concurrent-index');
+  });
+
   it('--tool-version and --help still work', () => {
     expect(run(['--tool-version'])).toMatchObject({ status: 0, stdout: expect.stringMatching(/^\d+\.\d+\.\d+\n$/) });
     expect(run(['--help']).stdout).toContain('check');
@@ -381,6 +417,13 @@ it('the workflow in examples works in a pull request', () => {
   expect(bad.status).toBe(1);
   expect(bad.stderr).toContain('checking 1 of 2 migrations');
   expect(bad.stdout).toContain('1 error, 0 warnings (1 file');
+  // Copied as it is, it has to work for the other database too.
+  expect(yaml.split('\n').filter((l) => !l.trim().startsWith('#')).join('\n')).not.toMatch(/--version|--dialect/);
+  file(`${migration}/migration_lock.toml`, 'provider = "postgresql"\n');
+  const postgres = sh(commands.join('\n'));
+  expect(postgres.status).toBe(1);
+  expect(postgres.stderr).toContain('Prisma for PostgreSQL');
+  expect(sh('git checkout -q .').status).toBe(0);
   file('README.md', 'x');
   expect(sh(`git checkout -qb docs && ${git} add -A && ${git} commit -qm docs && git checkout -q main && ${git} merge -q --no-ff -m merge docs`).status).toBe(0);
   expect(sh(commands.join('\n')).status).toBe(0);

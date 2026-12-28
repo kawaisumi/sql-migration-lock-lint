@@ -16,7 +16,7 @@ describe('fixtures', () => {
 
 describe('rule matrix', () => {
   const rules = ruleCatalog.filter((r) => r.id.includes('/'));
-  it('covers the 18 rules', () => expect(rules).toHaveLength(18));
+  it('covers the 19 rules', () => expect(rules).toHaveLength(19));
   it.each(rules.map((r) => r.id))('%s has at least 2 unsafe and 2 safe cases', (id) => {
     expect(fixtures.flatMap((f) => f.expected).filter((e) => e.endsWith(` ${id}`)).length).toBeGreaterThanOrEqual(2);
     expect(fixtures.flatMap((f) => f.ok).filter((r) => r === id).length).toBeGreaterThanOrEqual(2);

@@ -1,5 +1,5 @@
 import type { DdlOp, LockImpact, MysqlDdlClass, SafeRewriteGuide, Statement } from '../types.js';
-import { blocksWrites, classifyMysqlOp, classifyMysqlOps, rowVersionLimit, worst } from '../mysql-online-ddl.js';
+import { blocksWrites, classifyMysqlOp, classifyMysqlOps, hasNoImplicitDefault, rowVersionLimit, worst } from '../mysql-online-ddl.js';
 import { displayName, quoteName, renderType, RUN_SQL, withClause } from '../sql-text.js';
 import { atLeast } from '../version.js';
 import type { Finding, Rule, RuleContext } from './types.js';
@@ -44,14 +44,14 @@ function alterOf(stmt: Statement, ctx: RuleContext): NonNullable<Statement['mysq
   return alter && !ctx.isNewTable(alter.table) ? alter : undefined;
 }
 
-const INPLACE = 'ALGORITHM=INPLACE, LOCK=NONE';
+export const INPLACE = 'ALGORITHM=INPLACE, LOCK=NONE';
 
 /** 8.0.29 has a bug in INSTANT ADD / DROP COLUMN that corrupts data. */
 function hasInstantBug(ctx: RuleContext): boolean {
   return ctx.version.join('.') === '8.0.29';
 }
 
-function bestAddColumnClause(ctx: RuleContext): string {
+export function bestAddColumnClause(ctx: RuleContext): string {
   return atLeast(ctx.version, 8, 0, 12) && !hasInstantBug(ctx) ? 'ALGORITHM=INSTANT' : INPLACE;
 }
 
@@ -88,7 +88,9 @@ function clauseGuide(stmt: Statement, ctx: RuleContext, clause: string, then: st
     return { steps: [`Move this action into an ALTER TABLE of its own, with ${clause}. MySQL refuses that clause for the statement as a whole, because another action in it cannot run that way.`, ...then] };
   }
   const { sql, step } = withClause(stmt, clause, skip);
-  return { steps: [step, ...then], ...(sql ? { sql } : {}) };
+  // With a clause it would fail all the same, so sql/required-column-without-default comes first.
+  const fails = stmt.ops.some((op) => op.op === 'add_column' && hasNoImplicitDefault(op.type));
+  return { steps: [step, ...then], ...(sql && !fails ? { sql } : {}) };
 }
 
 // ------------------------------------------------------------------ 1
@@ -295,14 +297,14 @@ export const addColumnPositionLock: Rule = {
     const atEnd = classifyMysqlOps(stmt.ops.map((op) => (op.op === 'add_column' ? { ...op, position: undefined } : op) as DdlOp), alter.table, ctx.version, ctx.history);
     return stmt.ops.flatMap((op, i): Finding[] => {
       // Where the action copies the table anyway, the position is not the problem.
-      if (op.op !== 'add_column' || !op.position || classes[i] !== 'online-rebuild') return [];
+      if (op.op !== 'add_column' || !op.position || classes[i] !== 'online-rebuild' || ctx.reported.has(op.offset)) return [];
       // Nor where the end of the table would be worse, next to a virtual column that then moves.
       if (atEnd[i] === 'copy') return [];
       // Nor where the table is rebuilt for another reason as well.
       if (atEnd[i] === 'online-rebuild' && atLeast(ctx.version, 8, 0, 12)) return [];
       const clause = bestAddColumnClause(ctx);
       const ranges = stmt.ops.flatMap((o) => (o.op === 'add_column' && o.positionRange ? [o.positionRange] : []));
-      const keep = allActionsTake(stmt, ctx, INPLACE) ? withClause(stmt, INPLACE).sql : undefined;
+      const keep = clauseGuide(stmt, ctx, INPLACE, []).sql;
       return [
         {
           offset: op.offset,

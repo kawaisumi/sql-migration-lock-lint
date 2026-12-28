@@ -1,7 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { notChecked, ruleCatalog, worstVerdict, type Diagnostic, type Dialect, type LintOptions, type LintResult } from 'sql-migration-lock-lint-core';
-import { CONFIG_NAME, finishResult, LintFailure, type Config, type EngineHost } from 'sql-migration-lock-lint-core/node';
+import { CONFIG_NAME, finishResult, lintAsRun, LintFailure, type Config, type EngineHost, type LintRequest, type RunBy } from 'sql-migration-lock-lint-core/node';
 import { z } from 'zod';
 import pkg from '../package.json' with { type: 'json' };
 import { MAX_FILE_BYTES, Project } from './project-files.js';
@@ -25,7 +25,7 @@ const detail = z
 const singleTransaction = z
   .boolean()
   .optional()
-  .describe('PostgreSQL: true when the migration tool runs each file in one transaction without BEGIN in the file, as most tools do. Known for Prisma and Drizzle.');
+  .describe('PostgreSQL: true when the migration tool runs each file in one transaction without BEGIN in the file, as most tools do. Known for Prisma and Drizzle. false for SQL that a person runs by hand outside of a transaction.');
 const placeholders = z.record(z.string(), z.string()).optional().describe('Values for ${name} in the SQL, as Flyway uses it');
 
 const toDialect = (name: z.infer<typeof dialect>): Dialect => (name === 'mysql' ? 'mysql' : 'postgres');
@@ -64,6 +64,7 @@ const lintOutput = {
   filesChecked: z.number().int().optional(),
   migrations: z.array(z.object({ tool: z.string(), directory: z.string() })).optional().describe('Generated migrations that were recognized'),
   migrationsLeftOut: z.number().int().optional().describe('More directories that were checked as well'),
+  runBy: z.array(z.string()).optional().describe('The project uses these tools, so the SQL was checked the way they run it, which often is one transaction. For SQL that is run by hand instead, pass singleTransaction: false.'),
   skipped: z.array(z.string()).optional().describe('What was found but not checked'),
   config: z.object({ file: z.string(), rulesOff: z.array(z.string()).optional() }).optional().describe('Configuration file that was used, and the rules that it switches off'),
   dialect: z.string(),
@@ -88,12 +89,13 @@ interface Report {
   detail: 'compact' | 'full';
   config?: Config | undefined;
   migrations?: { tool: string; directory: string }[];
+  runs?: RunBy[][];
   skipped?: string[];
 }
 
 const RANK = { error: 0, warning: 1, info: 2 } as const;
 
-function toResult({ results, file, detail, config, migrations, skipped = [] }: Report): CallToolResult {
+function toResult({ results, file, detail, config, migrations, runs = [], skipped = [] }: Report): CallToolResult {
   const all = results.flatMap(({ file: name, result }) => result.diagnostics.map((d) => ({ name, d })));
   let kept = all;
   if (all.length > MAX_DIAGNOSTICS) {
@@ -105,12 +107,14 @@ function toResult({ results, file, detail, config, migrations, skipped = [] }: R
   const verdict = worstVerdict(results.map(({ result }) => result.verdict));
   const ignored = results.flatMap(({ file: name, result }) => result.ignored.map((i) => ({ ...(name !== undefined ? { file: name } : {}), ...i })));
   const first = results[0]!.result;
+  const runBy = [...new Set(runs.flatMap((r) => r.map((x) => x.tool)))];
   const rulesOff = Object.entries(config?.rules ?? {}).flatMap(([id, setting]) => ((Array.isArray(setting) ? setting[0] : setting) === 'off' ? [id] : []));
   const structuredContent = {
     verdict,
     safe: verdict === 'safe',
     ...(file !== undefined ? { file } : results[0]!.file !== undefined ? { filesChecked: results.length } : {}),
     ...(migrations ? { migrations: migrations.slice(0, MAX_LISTED), ...(migrations.length > MAX_LISTED ? { migrationsLeftOut: migrations.length - MAX_LISTED } : {}) } : {}),
+    ...(runBy.length > 0 ? { runBy } : {}),
     ...(skipped.length > 0 ? { skipped: skipped.slice(0, MAX_LISTED) } : {}),
     ...(config ? { config: { file: CONFIG_NAME, ...(rulesOff.length > 0 ? { rulesOff } : {}) } } : {}),
     dialect: first.dialect,
@@ -183,6 +187,12 @@ export function createServer(engine: EngineHost, root: string): McpServer {
     if (!dialect) throw new LintFailure(`Pass dialect: mysql or postgres. Neither ${CONFIG_NAME} nor the migrations of the project say it.`);
     return dialect;
   };
+  /** names: of the files that are reported. What the call or the configuration says about transactions wins. */
+  const lintPlain = async (request: LintRequest, names: (string | undefined)[]): Promise<{ linted: LintResult[]; runs: RunBy[][] }> => {
+    const { dialect, mode, singleTransaction } = request.options;
+    const runs = mode === 'query' || singleTransaction !== undefined ? names.map(() => []) : project.runsOf(dialect, names);
+    return { linted: await lintAsRun(engine, request, runs), runs };
+  };
   const server = new McpServer(
     { name: 'sql-migration-lock-lint', version: pkg.version },
     {
@@ -220,8 +230,8 @@ export function createServer(engine: EngineHost, root: string): McpServer {
       guarded(async () => {
         const config = project.config();
         const options = lintOptions(input, config, needDialect(wantedDialect(input, config)));
-        const [result] = await engine.lint({ files: [{ name: 'input.sql', sql }], options });
-        return toResult({ results: [{ result: result! }], detail, config });
+        const { linted, runs } = await lintPlain({ files: [{ name: 'input.sql', sql }], options }, [undefined]);
+        return toResult({ results: [{ result: linted[0]! }], detail, config, runs });
       }),
   );
 
@@ -274,8 +284,8 @@ export function createServer(engine: EngineHost, root: string): McpServer {
         const { isDirectory, files, links } = project.read(path);
         const earlier = historyDir === undefined ? [] : project.readEarlier(historyDir, path);
         const options = lintOptions(input, config, needDialect(wanted));
-        const linted = await engine.lint({ files: [...earlier.map((f) => ({ ...f, historyOnly: true })), ...files], options });
-        if (!isDirectory) return toResult({ results: [{ result: linted[0]! }], file: files[0]!.name, detail, config });
+        const { linted, runs } = await lintPlain({ files: [...earlier.map((f) => ({ ...f, historyOnly: true })), ...files], options }, files.map((f) => f.name));
+        if (!isDirectory) return toResult({ results: [{ result: linted[0]! }], file: files[0]!.name, detail, config, runs });
         const missed = links.map((file) => ({
           file,
           result: {
@@ -286,7 +296,7 @@ export function createServer(engine: EngineHost, root: string): McpServer {
             ignored: [],
           },
         }));
-        return toResult({ results: [...linted.map((result, i) => ({ file: files[i]!.name, result })), ...missed], detail, config });
+        return toResult({ results: [...linted.map((result, i) => ({ file: files[i]!.name, result })), ...missed], detail, config, runs });
       }),
   );
 

@@ -105,6 +105,16 @@ function movesRows(op: DdlOp, cls: MysqlDdlClass, info: TableInfo | undefined): 
   return op.op === 'drop_column' && info?.columns?.get(op.column.toLowerCase())?.generated !== 'VIRTUAL';
 }
 
+/**
+ * MySQL fills a required column without DEFAULT with 0 or ''. These types have no
+ * such value: dates would get '0000-00-00', which strict mode refuses. So the
+ * statement is never INSTANT, and fails as soon as the table has a row.
+ */
+export function hasNoImplicitDefault(type: ColumnType | undefined): boolean {
+  if (!type?.notNull || type.hasDefault || type.generated) return false;
+  return /^(date|datetime|geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection|geomcollection)$/.test(type.base);
+}
+
 export function classifyMysqlOp(op: DdlOp, v: Version, history: SchemaHistory): MysqlDdlClass {
   const instantFrom = (patch: number): MysqlDdlClass => (atLeast(v, 8, 0, patch) ? 'instant' : 'online-rebuild');
   switch (op.op) {
@@ -115,6 +125,7 @@ export function classifyMysqlOp(op: DdlOp, v: Version, history: SchemaHistory): 
         if (op.position) return 'copy';
         return atLeast(v, 8, 0, 12) ? 'instant' : 'online';
       }
+      if (hasNoImplicitDefault(op.type)) return 'online-rebuild';
       return instantFrom(op.position ? 29 : 12);
     case 'drop_column': {
       if (history.columnType(op.table, op.column)?.generated === 'VIRTUAL') return atLeast(v, 8, 0, 12) && history.indexesOn(op.table, op.column).length === 0 ? 'instant' : 'online';
