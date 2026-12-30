@@ -4,8 +4,8 @@ import { spawnSync } from 'node:child_process';
 export const dockerCommand = (process.env.DOCKER ?? 'docker').split(' ');
 const [command, ...prefix] = dockerCommand;
 
-export function docker(args, input) {
-  return spawnSync(command, [...prefix, ...args], { input, encoding: 'utf8', maxBuffer: 1e9 });
+export function docker(args, input, timeout) {
+  return spawnSync(command, [...prefix, ...args], { input, encoding: 'utf8', maxBuffer: 1e9, timeout });
 }
 
 /** Data in memory and no flushing: the servers are thrown away anyway. */
