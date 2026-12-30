@@ -31,6 +31,10 @@ describe('new commits never name an AI as author or co-author', () => {
     const cutoff = commit('old\n\nCo-Authored-By: Claude <noreply@anthropic.com>', AI, AI);
     commit('new\n\nAssisted-by: Claude');
     commit('by a person\n\nCo-Authored-By: Someone <someone@example.com>');
+    // People are called Claude too.
+    commit('x', { name: 'Claude Dupont', email: 'claude.dupont@example.com' });
+    commit('x', { name: 'Claude Aimard', email: 'claude@anthropic.community' });
+    commit('x\n\nCo-Authored-By: Jean-Claude Martin <2+jcmartin@users.noreply.github.com>\nCo-Authored-By: Claude <claude@example.com>');
     expect(check(cutoff)).toBe(0);
   });
 
@@ -39,6 +43,12 @@ describe('new commits never name an AI as author or co-author', () => {
     ['committer', () => commit('x', OWNER, AI)],
     ['co-author', () => commit('x\n\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>')],
     ['co-author without address', () => commit('x\n\nco-authored-by: claude')],
+    ['bot author', () => commit('x', { name: 'claude[bot]', email: '209825114+claude[bot]@users.noreply.github.com' })],
+    ['bot author with another address', () => commit('x', { name: 'claude[bot]', email: 'bot@example.com' })],
+    ['author with only the address of the bot', () => commit('x', { name: 'helper', email: '209825114+claude[bot]@users.noreply.github.com' })],
+    ['bot co-author', () => commit('x\n\nCo-authored-by: claude[bot] <209825114+claude[bot]@users.noreply.github.com>')],
+    ['co-author with the name of a model', () => commit('x\n\nCo-authored-by: Claude Opus 5 <someone@example.com>')],
+    ['second co-author', () => commit('x\n\nCo-authored-by: Someone <a@example.com>\nCo-authored-by: Claude <noreply@anthropic.com>')],
   ])('rejects an AI as %s', (_, make) => {
     const cutoff = commit('old');
     make();

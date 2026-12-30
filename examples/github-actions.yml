@@ -20,4 +20,4 @@ jobs:
       # Without it the oldest supported release is assumed.
       # Large, busy PostgreSQL tables? Require a lock_timeout: put this into .locklintrc.json
       # { "rules": { "pg/missing-lock-timeout": ["error", { "maxTimeout": "5s" }] } }
-      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed"
+      - run: npx --yes sql-migration-lock-lint@0.1.2 --only "$RUNNER_TEMP/changed"

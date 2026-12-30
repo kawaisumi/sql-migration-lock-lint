@@ -116,7 +116,7 @@ jobs:
       # Without it the oldest supported release is assumed.
       # Large, busy PostgreSQL tables? Require a lock_timeout: put this into .locklintrc.json
       # { "rules": { "pg/missing-lock-timeout": ["error", { "maxTimeout": "5s" }] } }
-      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed"
+      - run: npx --yes sql-migration-lock-lint@0.1.2 --only "$RUNNER_TEMP/changed"
 ```
 
 A repository that needs more than one version, or that is not at the root, can have a `.locklintrc.json` next to each project and one `run` line with its directory for each.
@@ -130,13 +130,13 @@ lock-lint:
   rules: [{ if: $CI_MERGE_REQUEST_IID }]
   script:
     - git diff -z --name-only --diff-filter=d "$CI_MERGE_REQUEST_DIFF_BASE_SHA" > /tmp/changed
-    - npx --yes sql-migration-lock-lint@0.1.0 --only /tmp/changed
+    - npx --yes sql-migration-lock-lint@0.1.2 --only /tmp/changed
 ```
 
 To show the findings in the pull request, write SARIF and upload it. This needs GitHub Code Scanning and `security-events: write`:
 
 ```yaml
-      - run: npx --yes sql-migration-lock-lint@0.1.0 --only "$RUNNER_TEMP/changed" --format sarif > lock-lint.sarif
+      - run: npx --yes sql-migration-lock-lint@0.1.2 --only "$RUNNER_TEMP/changed" --format sarif > lock-lint.sarif
       - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
@@ -169,7 +169,7 @@ Files in one run are read as one history, and `--history` adds earlier files wit
 | 1 | Findings at or above `--fail-on` |
 | 2 | The check did not run: bad option, missing file, empty directory, no Prisma or Drizzle migrations found |
 
-Without `--version` the oldest supported release is assumed (MySQL 8.0.0, PostgreSQL 14), which gives the strictest answer.
+`--version` is the version of the database server. `--tool-version` prints the version of this tool. Without `--version` the oldest supported release is assumed (MySQL 8.0.0, PostgreSQL 14), which gives the strictest answer.
 
 ### Transactions (PostgreSQL)
 

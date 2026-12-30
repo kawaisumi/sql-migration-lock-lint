@@ -1,6 +1,6 @@
 {
   "name": "sql-migration-lock-lint-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "mcpName": "io.github.kawaisumi/sql-migration-lock-lint",
   "description": "MCP server that lets AI coding agents check MySQL and PostgreSQL migrations for table locks and rewrites, with concrete safe rewrites.",
   "license": "MIT",
@@ -11,6 +11,6 @@
   "files": ["dist"],
   "engines": { "node": ">=20" },
   "scripts": { "build": "tsup" },
-  "dependencies": { "@modelcontextprotocol/sdk": "^1.32.3", "libpg-query": "18.3.0", "node-sql-parser": "5.4.0", "zod": "^4.6.6" },
-  "devDependencies": { "sql-migration-lock-lint-core": "workspace:*" }
+  "dependencies": { "libpg-query": "18.3.0", "node-sql-parser": "5.4.0" },
+  "devDependencies": { "@modelcontextprotocol/sdk": "^1.32.3", "sql-migration-lock-lint-core": "workspace:*", "zod": "^4.6.6" }
 }

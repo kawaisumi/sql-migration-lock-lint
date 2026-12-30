@@ -457,6 +457,16 @@ describe('check: Prisma and Drizzle without any path', () => {
     expect(run(['--tool-version'])).toMatchObject({ status: 0, stdout: expect.stringMatching(/^\d+\.\d+\.\d+\n$/) });
     expect(run(['--help']).stdout).toContain('check');
   });
+
+  it('--version alone shows the version of the tool, but is not a passed check', () => {
+    const r = run(['--version']);
+    expect(r.stdout).toBe(run(['--tool-version']).stdout);
+    expect(r.stderr).toContain('no SQL was checked');
+    expect(r.status).toBe(2);
+    // With another argument it stays the version of the server, which must not be missing.
+    expect(run(['lint', '--version'])).toMatchObject({ status: 2, stdout: '' });
+    expect(run(['lint', '-d', 'mysql', '--version', '8.0.36'], 'SELECT 1')).toMatchObject({ status: 0 });
+  });
 });
 
 it('the workflow in examples works in a pull request', () => {

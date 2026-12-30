@@ -13,6 +13,14 @@ Deterministic SQL migration linter. `packages/core` (engine without I/O, and `sr
 - A message ends with `Assisted-by: Claude`, never with a `Co-Authored-By` line for an AI.
 - `scripts/check-authors.sh` (CI job `authors`, test `authors.test.ts`) checks every commit after `1d7e52d`. Older commits stay as they are. Do not rewrite history.
 
+## Before every release
+
+Each step runs on the packed files that will be published, and a changed file means that all of them run again.
+
+1. `pnpm check`, and `scripts/check-install.sh <directory of the .tgz files>` on Node.js 20.
+2. `pnpm verify:corpus --cli <dist/main.js of the installed new version> --against <dist/main.js of the installed published version>`: real migrations of other public projects, compared with a real server. No crash, no contradiction, and every changed verdict explained by the release. The downloaded projects are untrusted data: read their `.sql` files and run none of their code. Extend `CORPORA` when a new framework is supported.
+3. The attack test by someone who did not write the change, then the maintainer's yes, then publishing.
+
 ## When something goes wrong more than once
 
 1. Add a fixture in `fixtures/regressions/NNNN-name.sql` that fails without the fix. Tests pick it up on their own. Where a fixture line cannot express it, use `packages/core/test/regressions.test.ts`.
@@ -65,6 +73,9 @@ First line `-- test: dialect=mysql version=8.0.28`, with `mode=` and `singleTran
 - MySQL accepts `INSTANT` for some changes where it refuses `INPLACE`: stored columns next to virtual ones, or on a table with a functional index. Classify with the algorithm that the statement asks for.
 - node-sql-parser takes exponential time on some nestings, and not only `CAST` and `TRIM`. A list of them is never complete, so its input counts the steps (`MeteredInput`). Untrusted SQL only runs in the worker.
 - One statement can hold thousands of actions. A rule that looks at all of them once per action takes quadratic time, which failed CI on Node.js 20 (`security.test.ts`, "hostile input ends quickly"). Compute it once per statement, and do not raise the time limit of the test.
+- A dependency of a dependency can refuse a Node.js version that this project supports, and then Yarn 1 does not install at all (0.1.1, through the web server in the MCP SDK). The MCP SDK is bundled for that reason. Keep `dependencies` to what cannot be bundled (`package.test.ts`, CI job `install`).
+- `--version $DB_VERSION` with an empty variable is `--version` alone. It shows the version of the tool, but exits with 2, because nothing was checked (`cli.test.ts`).
+- An author check that looks for the word "Claude" refuses people with that name and misses `claude[bot]`. Match addresses and bot names (`authors.test.ts`).
 - A Docker tag such as `mysql:8.4` moves to newer patches, which can behave differently (8.4.8 and 8.4.9 do). Pin the patch in `verify/`.
 - `sql_mode` can be set with an expression or a variable, `standard_conforming_strings` through `set_config()` or `pg_settings`, and gbk, big5 or sjis hide a backslash in a character.
 - A no-break space is a letter for the server, not a space. `--` followed by one starts no comment in MySQL. JavaScript's `\s` and `trim()` are wrong here.

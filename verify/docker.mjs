@@ -20,9 +20,10 @@ export const POSTGRES = {
   ready: (name) => docker(['exec', name, 'psql', '-U', 'postgres', '-h127.0.0.1', '-c', 'SELECT 1']).status === 0,
 };
 
+let containers = 0;
 /** Runs fn with a throwaway container and always removes it. */
 export async function withContainer(image, options, serverArgs, ready, fn) {
-  const name = `lock-lint-verify-${image.replace(/\W/g, '-')}-${process.pid}`;
+  const name = `lock-lint-verify-${image.replace(/\W/g, '-')}-${process.pid}-${containers++}`;
   const started = docker(['run', '-d', '--rm', '--name', name, ...options, image, ...serverArgs]);
   if (started.status !== 0) throw new Error(`Cannot start ${image}: ${started.stderr}`);
   try {

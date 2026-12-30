@@ -11,7 +11,8 @@
     "check": "pnpm build && pnpm typecheck && pnpm test",
     "verify:mysql": "node verify/mysql.mjs",
     "verify:postgres": "node verify/postgres.mjs",
-    "verify:type-change": "node verify/type-change.mjs"
+    "verify:type-change": "node verify/type-change.mjs",
+    "verify:corpus": "node verify/corpus.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

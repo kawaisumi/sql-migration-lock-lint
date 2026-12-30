@@ -229,6 +229,12 @@ async function main(argv: string[]): Promise<number> {
     await write(`${pkg.version}\n`);
     return exit;
   }
+  // An empty variable in "--version $DB_VERSION" ends here too. That must not pass as a check without findings.
+  if (argv.length === 3 && argv[2] === '--version') {
+    await write(`${pkg.version}\n`);
+    process.stderr.write('lock-lint: This is the version of the tool, and no SQL was checked. To check, add the version of the database server, for example --version 8.0.36.\n');
+    return EXIT.usage;
+  }
   const program = new Command('lock-lint')
     .description('Finds SQL migrations that lock or rewrite tables in MySQL 8 and PostgreSQL.')
     .option('--tool-version', 'print the version of this tool')

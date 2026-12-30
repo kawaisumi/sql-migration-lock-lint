@@ -1,6 +1,6 @@
 {
   "name": "sql-migration-lock-lint",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "SQL migration linter for MySQL 8 and PostgreSQL: version-aware lock and table-rewrite checks for CI, with SARIF output.",
   "license": "MIT",
   "type": "module",
