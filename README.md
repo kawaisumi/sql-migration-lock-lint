@@ -1,6 +1,7 @@
 # sql-migration-lock-lint
 
 [![CI](https://github.com/kawaisumi/sql-migration-lock-lint/actions/workflows/ci.yml/badge.svg)](https://github.com/kawaisumi/sql-migration-lock-lint/actions/workflows/ci.yml)
+[![sql-migration-lock-lint-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/kawaisumi/sql-migration-lock-lint/badges/score.svg)](https://glama.ai/mcp/servers/kawaisumi/sql-migration-lock-lint)
 
 A SQL migration linter for **MySQL 8** and **PostgreSQL** that knows which DDL locks or rewrites your tables **on your exact server version**. It finds the migrations of **Prisma** and **Drizzle** on its own, runs as a CLI and in CI, and is an **MCP server**, so AI coding agents can check the SQL they write and fix it themselves.
 
